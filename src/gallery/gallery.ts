@@ -797,8 +797,14 @@ class GalleryWebview {
 		const items = this.resolveItems(ids);
 		if (items.length === 0) { return; }
 
+		// In a remote workspace the extension host sees remote files as `file:`
+		// URIs (VS Code maps them to `vscode-remote:` on the UI side), but that
+		// provider has no trash capability. Only local workspaces use the OS
+		// trash; remote workspaces always delete permanently.
+		const isRemote = (vscode.env.remoteName ?? "").length > 0;
 		const enableTrash = vscode.workspace.getConfiguration('files').get<boolean>('enableTrash', true);
-		const useTrash = enableTrash && items.every(item => item.uri.scheme === "file");
+		const useTrash = enableTrash && !isRemote
+			&& items.every(item => item.uri.scheme === "file");
 		const verb = useTrash ? "Delete" : "Permanently Delete";
 
 		const names = items.slice(0, 10).map(

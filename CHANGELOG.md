@@ -12,6 +12,7 @@
 
 ### Fixed
 - A failed folder scan no longer leaves the loading indicator running or makes sorting and grid/list switching stop working; a user navigation is no longer cancelled by a concurrent watcher or manual refresh.
+- Deleting files in SSH / remote workspaces no longer fails with "…via trash because provider does not support it": remote workspaces now always delete permanently (after confirmation) instead of requesting the remote file system's trash.
 
 ## [1.4.0] - 2026-12-01
 ### Added

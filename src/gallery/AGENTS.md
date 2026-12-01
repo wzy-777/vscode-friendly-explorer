@@ -31,7 +31,7 @@
 - `navigateUp`：进入父文件夹（扩展端用 `utils.getParentUri()` 计算；`canNavigateUp()` 限制在 workspace 文件夹内，避免超出 webview 的 `localResourceRoots`）。导航消息通过 `queueNavigation()` 串行执行，连续快速点击 Up 不会丢失层级。
 - `refresh`：重新扫描当前文件夹。
 - `openImageViewer`：`{ itemId, preview }`；扩展端用 `vscode.open` 在第二列打开；双击为常驻（`preview: false`）。
-- `deleteItems`：`{ ids: string[] }`；扩展端弹确认框后用 `workspace.fs.delete`（本地优先 Trash，其余永久删除）。
+- `deleteItems`：`{ ids: string[] }`；扩展端弹确认框后用 `workspace.fs.delete`。**只有本地工作区**（`vscode.env.remoteName` 为空且 scheme 为 `file`）使用系统 Trash；远程工作区（远程扩展宿主把 `vscode-remote:` 映射成 `file:`，但 UI 侧提供程序没有 Trash 能力）与虚拟文件系统一律永久删除。
 - `moveItems`：`{ ids: string[], targetFolderId }`；扩展端检查重名后用 `workspace.fs.rename` 移动。recursive 模式下目标是分组文件夹，已在目标文件夹内的图片会被过滤。
 
 扩展端 → 前端：
