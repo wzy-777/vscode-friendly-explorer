@@ -13,7 +13,8 @@ declare module 'custom_typings' {
         size: number,
         mtime: number,
         ctime: number,
-        status: "" | "refresh",
+        /** Whether size/mtime/ctime have been read. The listing is posted without them so the first paint is fast. */
+        statsLoaded: boolean,
     };
 
     export type TSubfolder = {
@@ -22,6 +23,8 @@ declare module 'custom_typings' {
         name: string,
         mtime: number,
         ctime: number,
+        /** Whether mtime/ctime have been read. */
+        statsLoaded: boolean,
     };
 
     export type TFolder = {

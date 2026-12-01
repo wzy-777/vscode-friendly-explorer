@@ -90,55 +90,114 @@ function getExtension(filename: string) {
 	return dotIndex > 0 ? filename.slice(dotIndex + 1).toUpperCase() : '';
 }
 
-/** Read the direct children (subfolders and supported images) of a folder. */
+export type TStatTarget = {
+	/** Stable id of the TImage / TSubfolder this stat belongs to. */
+	id: string,
+	kind: "image" | "folder",
+	uri: vscode.Uri,
+};
+
+export type TStatResult = {
+	id: string,
+	kind: "image" | "folder",
+	stat?: vscode.FileStat, // undefined when the entry disappeared or could not be read
+};
+
+/**
+ * Stat entries with bounded concurrency and optional cancellation. Results are
+ * delivered in batches (plus a final `done` batch) so callers can stream
+ * metadata to the webview without flooding it with one message per file.
+ */
+export async function statAll(
+	targets: TStatTarget[],
+	onBatch: (results: TStatResult[], done: boolean) => void,
+	options: { concurrency?: number, batchSize?: number, isCancelled?: () => boolean } = {},
+) {
+	const isCancelled = options.isCancelled ?? (() => false);
+	if (targets.length === 0) {
+		onBatch([], true);
+		return;
+	}
+
+	const concurrency = Math.max(1, Math.min(options.concurrency ?? 32, targets.length));
+	const batchSize = Math.max(1, options.batchSize ?? 200);
+	let nextIndex = 0;
+	let cancelled = false;
+	let batch: TStatResult[] = [];
+
+	const flush = (done: boolean) => {
+		if (batch.length === 0 && !done) { return; }
+		const results = batch;
+		batch = [];
+		onBatch(results, done);
+	};
+
+	const worker = async () => {
+		while (!cancelled) {
+			if (isCancelled()) { cancelled = true; return; }
+			const index = nextIndex++;
+			if (index >= targets.length) { return; }
+			const target = targets[index];
+			let stat: vscode.FileStat | undefined;
+			try {
+				stat = await vscode.workspace.fs.stat(target.uri);
+			} catch {
+				stat = undefined; // the entry may have disappeared while scanning
+			}
+			if (isCancelled()) { cancelled = true; return; }
+			batch.push({ id: target.id, kind: target.kind, stat });
+			if (batch.length >= batchSize) { flush(false); }
+		}
+	};
+
+	await Promise.all(Array.from({ length: concurrency }, () => worker()));
+	if (!cancelled && !isCancelled()) { flush(true); }
+}
+
+/**
+ * Read the direct children (subfolders and supported images) of a folder.
+ *
+ * This only issues a single `readDirectory` call. size/mtime/ctime are left
+ * empty (`statsLoaded: false`) so callers can paint immediately; hydrate them
+ * in the background with `statAll()`.
+ */
 export async function readFolder(folderUri: vscode.Uri): Promise<TFolder> {
 	const entries = await vscode.workspace.fs.readDirectory(folderUri);
 	const imageExtensions = new Set(getImageExtensions().map(ext => ext.toLowerCase()));
 
 	const images: TImage[] = [];
 	const subfolders: TSubfolder[] = [];
-	await Promise.all(entries.map(async ([name, type]) => {
+	for (const [name, type] of entries) {
 		const childUri = vscode.Uri.joinPath(folderUri, name);
 
 		if (type & vscode.FileType.Directory) {
-			let stat: vscode.FileStat | undefined;
-			try {
-				stat = await vscode.workspace.fs.stat(childUri);
-			} catch {
-				// the folder may have disappeared while scanning
-			}
 			subfolders.push({
 				id: hash256(childUri.toString()),
 				uri: childUri,
 				name,
-				mtime: stat?.mtime ?? 0,
-				ctime: stat?.ctime ?? 0,
+				mtime: 0,
+				ctime: 0,
+				statsLoaded: false,
 			});
-			return;
+			continue;
 		}
 
-		if (!(type & vscode.FileType.File)) { return; }
+		if (!(type & vscode.FileType.File)) { continue; }
 
 		const ext = getExtension(name);
-		if (!imageExtensions.has(ext.toLowerCase())) { return; }
+		if (!imageExtensions.has(ext.toLowerCase())) { continue; }
 
-		let stat: vscode.FileStat;
-		try {
-			stat = await vscode.workspace.fs.stat(childUri);
-		} catch {
-			return; // the file may have disappeared while scanning
-		}
 		images.push({
 			id: hash256(childUri.toString()),
 			uri: childUri,
 			name,
 			ext,
-			size: stat.size,
-			mtime: stat.mtime,
-			ctime: stat.ctime,
-			status: "",
+			size: 0,
+			mtime: 0,
+			ctime: 0,
+			statsLoaded: false,
 		});
-	}));
+	}
 
 	return {
 		uri: folderUri,
@@ -152,22 +211,22 @@ export async function readFolder(folderUri: vscode.Uri): Promise<TFolder> {
 /**
  * Recursively collect supported images under `rootUri`, grouped by their
  * containing folder. Groups are returned in path order (images are sorted by
- * the sorter later).
+ * the sorter later). Like `readFolder()` this does not stat the images; the
+ * caller hydrates size/mtime/ctime with `statAll()`.
  */
-export async function readRecursiveGroups(rootUri: vscode.Uri): Promise<TImageGroup[]> {
+export async function readRecursiveGroups(
+	rootUri: vscode.Uri,
+	token?: vscode.CancellationToken,
+): Promise<TImageGroup[]> {
 	const imageUris = await vscode.workspace.findFiles(
-		new vscode.RelativePattern(rootUri, getImageGlob())
+		new vscode.RelativePattern(rootUri, getImageGlob()),
+		undefined,
+		undefined,
+		token,
 	);
 	const groups = new Map<string, TImageGroup>();
 
-	await Promise.all(imageUris.map(async imageUri => {
-		let stat: vscode.FileStat;
-		try {
-			stat = await vscode.workspace.fs.stat(imageUri);
-		} catch {
-			return; // the image may have disappeared while scanning
-		}
-
+	for (const imageUri of imageUris) {
 		const folderUri = imageUri.with({
 			path: path.posix.dirname(imageUri.path),
 			query: '',
@@ -192,14 +251,25 @@ export async function readRecursiveGroups(rootUri: vscode.Uri): Promise<TImageGr
 			uri: imageUri,
 			name,
 			ext: getExtension(name),
-			size: stat.size,
-			mtime: stat.mtime,
-			ctime: stat.ctime,
-			status: "",
+			size: 0,
+			mtime: 0,
+			ctime: 0,
+			statsLoaded: false,
 		});
-	}));
+	}
 
 	return [...groups.values()].sort((a, b) => a.path.localeCompare(b.path));
+}
+
+/** A TFolder with no direct contents; the recursive view only needs its root name/path. */
+export function createFolderStub(uri: vscode.Uri): TFolder {
+	return {
+		uri,
+		path: uri.path,
+		name: getUriName(uri),
+		images: [],
+		subfolders: [],
+	};
 }
 
 /** Display label for a group relative to the recursive root (root name for the root itself). */

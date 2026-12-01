@@ -95,6 +95,35 @@ img {
 	opacity: 0.75;
 }
 
+.loading-status {
+	display: inline-flex;
+	align-items: center;
+	gap: 6px;
+	margin-right: 8px;
+	font-size: 13px;
+	white-space: nowrap;
+	opacity: 0.8;
+}
+
+.loading-status[hidden] {
+	display: none;
+}
+
+.loading-spinner {
+	width: 12px;
+	height: 12px;
+	border: 2px solid currentColor;
+	border-right-color: transparent;
+	border-radius: 50%;
+	animation: fexp-spin 0.8s linear infinite;
+}
+
+@keyframes fexp-spin {
+	to {
+		transform: rotate(360deg);
+	}
+}
+
 .view-toggle {
 	display: flex;
 	margin-left: 8px;
@@ -214,6 +243,8 @@ select option {
 .gallery-item {
 	position: relative;
 	border-radius: 6px;
+	/* isolate each card's layout/style work from the rest of the grid */
+	contain: layout style;
 }
 
 .gallery-item.selected {

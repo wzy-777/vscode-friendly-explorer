@@ -24,15 +24,17 @@ function formatSize(size: number) {
 	return `${value.toFixed(digits)} ${units[unitIndex]}`;
 }
 
+const DATE_FORMATTER = new Intl.DateTimeFormat(undefined, {
+	year: "numeric",
+	month: "2-digit",
+	day: "2-digit",
+	hour: "2-digit",
+	minute: "2-digit",
+});
+
 function formatDate(ms: number) {
 	if (!ms) { return ""; }
-	return new Date(ms).toLocaleString(undefined, {
-		year: "numeric",
-		month: "2-digit",
-		day: "2-digit",
-		hour: "2-digit",
-		minute: "2-digit",
-	});
+	return DATE_FORMATTER.format(new Date(ms));
 }
 
 export default class HTMLProvider {
@@ -97,7 +99,7 @@ export default class HTMLProvider {
 		return [
 			this.toolbarHTML(),
 			this.listHeaderHTML(),
-			`<div class="gallery-content grid-view"></div>`,
+			`<div class="gallery-content grid-view"><p class="empty">Loading…</p></div>`,
 		].join('\n').trim();
 	}
 
@@ -119,6 +121,7 @@ export default class HTMLProvider {
 			</button>
 			<div class="current-path"></div>
 			<div class="toolbar-spacer"></div>
+			<span class="loading-status" hidden><span class="loading-spinner"></span>Loading…</span>
 			<div class="selection-info"></div>
 			<button class="toolbar-button codicon delete-button" title="Delete selected items (Delete)" disabled>
 				<img src="${icon("trash")}" alt="Delete selected items" />
@@ -194,8 +197,8 @@ export default class HTMLProvider {
 				<span class="list-col col-name">${name}</span>
 				<span class="list-col col-size">—</span>
 				<span class="list-col col-type">Folder</span>
-				<span class="list-col col-mtime">${utils.escapeHtml(formatDate(folder.mtime))}</span>
-				<span class="list-col col-ctime">${utils.escapeHtml(formatDate(folder.ctime))}</span>
+				<span class="list-col col-mtime">${utils.escapeHtml(folder.statsLoaded ? formatDate(folder.mtime) : "—")}</span>
+				<span class="list-col col-ctime">${utils.escapeHtml(folder.statsLoaded ? formatDate(folder.ctime) : "—")}</span>
 			</div>
 			`.trim();
 		}
@@ -237,6 +240,7 @@ export default class HTMLProvider {
 
 	private imageUrl(image: TImage) {
 		const base = this.webview.asWebviewUri(image.uri).toString();
+		if (!image.mtime) { return base; }
 		const separator = base.includes('?') ? '&' : '?';
 		return `${base}${separator}t=${image.mtime}`;
 	}
@@ -251,31 +255,35 @@ export default class HTMLProvider {
 			mtime: image.mtime,
 			ctime: image.ctime,
 		}));
+		const sizeText = image.statsLoaded ? formatSize(image.size) : "—";
+		const mtimeText = image.statsLoaded ? formatDate(image.mtime) : "—";
+		const ctimeText = image.statsLoaded ? formatDate(image.ctime) : "—";
 		if (viewMode === "list") {
 			const attributes = this.itemAttributes("image", image.id, image.name, "gallery-item image-item list-row");
 			return `
-			<div ${attributes} data-meta='${metadata}'>
+			<div ${attributes}>
 				<span class="list-col col-thumb">
-					<img class="list-thumb unloaded" src="${placeholder}" data-src="${src}" alt="" draggable="false" />
+					<img class="list-thumb unloaded" src="${placeholder}" data-src="${src}" decoding="async" alt="" draggable="false" />
 				</span>
 				<span class="list-col col-name">${name}</span>
-				<span class="list-col col-size">${utils.escapeHtml(formatSize(image.size))}</span>
+				<span class="list-col col-size">${utils.escapeHtml(sizeText)}</span>
 				<span class="list-col col-type">${utils.escapeHtml(image.ext)}</span>
-				<span class="list-col col-mtime">${utils.escapeHtml(formatDate(image.mtime))}</span>
-				<span class="list-col col-ctime">${utils.escapeHtml(formatDate(image.ctime))}</span>
+				<span class="list-col col-mtime">${utils.escapeHtml(mtimeText)}</span>
+				<span class="list-col col-ctime">${utils.escapeHtml(ctimeText)}</span>
 			</div>
 			`.trim();
 		}
 
 		const attributes = this.itemAttributes("image", image.id, image.name, "gallery-item image-item image-container tooltip");
 		return `
-		<div ${attributes} data-meta='${metadata}'>
+		<div ${attributes}>
 			<span class="tooltip-text"></span>
 			<img
 				class="image unloaded"
 				src="${placeholder}"
 				data-src="${src}"
 				data-meta='${metadata}'
+				decoding="async"
 				alt="${name}"
 				draggable="false"
 			/>

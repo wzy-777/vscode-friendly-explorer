@@ -7,9 +7,9 @@
 
 ## 两个功能入口
 1. **Gallery**（`src/gallery/gallery.ts`）：命令 `fexp.openGallery` → `WebviewPanel`（viewType `fexp.gallery`，`enableScripts` + `retainContextWhenHidden`）。类似 Windows 资源管理器，一次浏览**一个文件夹**：
-   - 用 `utils.readFolder()`（`workspace.fs.readDirectory` + `stat`）读取当前文件夹的直接子文件夹与受支持的图片，不递归。
+   - 用 `utils.readFolder()`（只做一次 `workspace.fs.readDirectory`）读取当前文件夹的直接子文件夹与受支持的图片，不递归。`size`/`mtime`/`ctime` 通过 `statsLoaded: false` 延后：面板先显示列表，随后 `utils.statAll()` 以有界并发在后台补齐，并按批推送给 webview（`POST.gallery.responseMetadata`）。所有消息携带 `generation`，新扫描会取消旧扫描。
    - 双击子文件夹进入；工具栏 Up 按钮（或 Backspace / Alt+Up，macOS 为 Cmd+Up）返回父文件夹，到 workspace 文件夹根为止（`canNavigateUp()`；这样所有图片都落在 webview 的 `localResourceRoots` 内）。
-   - 三种视图：**grid / list**（当前文件夹的直接内容）与 **recursive**（当前根目录下全部图片，用 `utils.readRecursiveGroups()` 按文件夹分组、可展开/折叠）。列表视图的列头可排序（name / size / ext / mtime / ctime，升降序）；递归视图用同一个排序控件对每组内图片排序。
+   - 三种视图：**grid / list**（当前文件夹的直接内容）与 **recursive**（当前根目录下全部图片，用 `utils.readRecursiveGroups()` 按文件夹分组、可展开/折叠）。列表视图的列头可排序（name / size / ext / mtime / ctime，升降序）；递归视图用同一个排序控件对每组内图片排序。排序时扩展端只发送 `responseOrder`（ID 顺序），webview 复用已有 DOM 节点重排；grid <-> list 切换不重扫。
    - 多选（Ctrl/Cmd+Click、Shift+Click、框选、Ctrl/Cmd+A）后可以删除；在 grid/list 中拖到子文件夹、在 recursive 中拖到文件夹标题即可移动。
    - 文件操作全部通过 `vscode.workspace.fs`（删除 / `rename` 移动），因而兼容远程文件系统。
 2. **Viewer**（`src/viewer/viewer.ts`）：`CustomReadonlyEditorProvider`，viewType `fexp.viewer`，接管 `package.json` selector 匹配的图片扩展名。
@@ -21,10 +21,10 @@
 - 这些都是运行时文件，未打进 bundle。发布由 `.vscodeignore` 控制：排除 `src/**/*.ts`，保留 js/css 与 `assets/`、`docs/logo-128.png`、`dist/`。
 
 ## 数据模型与 ID
-- `src/custom_typings.ts` 用 `declare module 'custom_typings'` 定义 `TImage` / `TSubfolder` / `TFolder`（`TFolder` 表示当前文件夹的即时内容）/ `TImageGroup`（递归视图中的一个文件夹分组）；以 `from 'custom_typings'` 引用。
+- `src/custom_typings.ts` 用 `declare module 'custom_typings'` 定义 `TImage` / `TSubfolder` / `TFolder`（`TFolder` 表示当前文件夹的即时内容）/ `TImageGroup`（递归视图中的一个文件夹分组）；以 `from 'custom_typings'` 引用。`TImage` / `TSubfolder` 带 `statsLoaded`，区分“已列出”和“已读到 size/mtime/ctime”。
 - ID 由 `utils.hash256()` 生成：`'H' + sha256(uri.toString())` 截断 16 位；folder 与 image 都用完整 URI，避免不同 scheme/authority 下相同路径冲突。
 - webview 与扩展之间用 **ID** 指定条目（打开、导航、删除、移动），扩展端再解析回 `vscode.Uri`，因此远程路径不会退化为本地路径。
-- `utils.readFolder()` 是直接内容扫描的唯一构造点，`utils.readRecursiveGroups()` 用 `workspace.findFiles` + `getImageGlob()` 构造递归分组；`stat` 失败的条目（扫描期间被删除）会被跳过。
+- `utils.readFolder()` 是直接内容扫描的唯一构造点，`utils.readRecursiveGroups()` 用 `workspace.findFiles` + `getImageGlob()` 构造递归分组；两者都不逐个 `stat`。`utils.statAll()` 负责有界并发的后台统计，`stat` 失败的条目保持 `statsLoaded: false`（列表显示 “—”，按时间/大小排序时排在末尾）。
 
 ## 支持格式
 - 唯一来源是 `package.json` 的 `customEditors[0].selector[0].filenamePattern`；`utils.getImageExtensions()` 正则解析，`utils.readFolder()` 用它过滤文件（大小写不敏感），`utils.getImageGlob()` 由它生成递归视图与 watcher 的 glob。别再维护第二份扩展名列表。

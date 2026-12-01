@@ -8,6 +8,7 @@ let gRoot = { name: "", path: "", canGoUp: false };
 let gSort = { valueName: "name", ascending: true };
 let gViewMode = "grid";
 let gLastViewMode = "grid";
+let gGeneration = 0;
 let gSelection = new Set();
 let gAnchorId = null;
 let gDragIds = new Set();
@@ -16,6 +17,35 @@ let gSuppressClickUntil = 0;
 
 const isMac = /Mac|iPhone|iPad|iPod/.test(navigator.platform || navigator.userAgent);
 
+const BATCH_PARSE_THRESHOLD = 20;
+
+const galleryDateFormatter = new Intl.DateTimeFormat(undefined, {
+	year: "numeric",
+	month: "2-digit",
+	day: "2-digit",
+	hour: "2-digit",
+	minute: "2-digit",
+});
+
+function formatGalleryDate(ms) {
+	if (!ms) { return ""; }
+	return galleryDateFormatter.format(new Date(ms));
+}
+
+function formatGallerySize(size) {
+	if (!Number.isFinite(size) || size < 0) { return ""; }
+	if (size < 1024) { return `${size} B`; }
+	const units = ["KB", "MB", "GB", "TB", "PB"];
+	let value = size / 1024;
+	let unitIndex = 0;
+	while (value >= 1024 && unitIndex < units.length - 1) {
+		value /= 1024;
+		unitIndex++;
+	}
+	const digits = value >= 100 ? 0 : value >= 10 ? 1 : 2;
+	return `${value.toFixed(digits)} ${units[unitIndex]}`;
+}
+
 const imageObserver = new IntersectionObserver(
 	(entries, observer) => {
 		entries.forEach(entry => {
@@ -23,18 +53,24 @@ const imageObserver = new IntersectionObserver(
 			const image = entry.target;
 			observer.unobserve(image);
 			if (image.dataset.src) {
+				// Remember that a request has started: reloadImage must restart
+				// it if a changed:true metadata batch arrives mid-load.
+				image.dataset.loading = "1";
 				image.src = image.dataset.src;
 			}
 			image.onload = () => {
+				delete image.dataset.loading;
 				image.classList.remove("unloaded");
 				image.classList.add("loaded");
 			};
 			image.onerror = () => {
+				delete image.dataset.loading;
 				image.classList.remove("unloaded");
 				image.classList.add("loaded");
 			};
 		});
-	}
+	},
+	{ rootMargin: "400px 0px", threshold: 0 },
 );
 
 function init() {
@@ -51,6 +87,15 @@ function initMessageListeners() {
 			case "POST.gallery.responseContentDOMs":
 				DOMManager.updateGlobalDoms(message);
 				break;
+			case "POST.gallery.responseMetadata":
+				DOMManager.applyMetadata(message);
+				break;
+			case "POST.gallery.responseOrder":
+				DOMManager.applyOrder(message);
+				break;
+			case "POST.gallery.responseError":
+				DOMManager.handleError(message);
+				break;
 		}
 	});
 }
@@ -62,20 +107,67 @@ class DOMManager {
 		return template.content.firstChild;
 	}
 
+	/** Parse many fragments at once; the browser parser handles a whole batch faster than N template calls. */
+	static parseHTMLList(htmlList) {
+		if (htmlList.length === 0) { return []; }
+		if (htmlList.length < BATCH_PARSE_THRESHOLD) {
+			return htmlList.map(html => DOMManager.htmlToDOM(html));
+		}
+		const template = document.createElement("template");
+		template.innerHTML = htmlList.join("\n");
+		return Array.from(template.content.children);
+	}
+
+	static release(element) {
+		if (!element) { return; }
+		EventListener.unobserveImages(element);
+		element.remove();
+	}
+
+	static setChildren(parent, elements) {
+		const fragment = document.createDocumentFragment();
+		for (const element of elements) {
+			fragment.appendChild(element);
+		}
+		parent.replaceChildren(fragment);
+	}
+
 	static requestContentDOMs() {
+		DOMManager.setLoading(true);
 		vscode.postMessage({
 			command: "POST.gallery.requestContentDOMs",
 		});
 	}
 
+	static setLoading(loading) {
+		const status = document.querySelector(".toolbar .loading-status");
+		if (status) { status.hidden = !loading; }
+	}
+
+	static handleError(message) {
+		// Ignore errors from scans older than the content currently shown.
+		if (typeof message.generation === "number" && message.generation < gGeneration) {
+			return;
+		}
+		DOMManager.setLoading(false);
+	}
+
 	static updateGlobalDoms(message) {
 		const content = JSON.parse(message.content);
+		if (typeof content.generation === "number") { gGeneration = content.generation; }
+		DOMManager.setLoading(false);
+
 		const rootChanged = gRoot.path !== content.root.path;
 		const modeChanged = content.viewMode !== gLastViewMode;
 		gLastViewMode = content.viewMode;
 		gViewMode = content.viewMode;
 		gRoot = content.root;
 		gSort = content.sort;
+
+		// Reset collapse state before sync so reused group sections are expanded
+		// in the new directory (in the old code the set was cleared afterwards,
+		// leaving the sections visually collapsed).
+		if (rootChanged) { gCollapsedGroups.clear(); }
 
 		const contentElement = document.querySelector(".gallery-content");
 		let elements;
@@ -88,12 +180,7 @@ class DOMManager {
 			emptyText = "No images found in this folder tree.";
 		} else {
 			if (modeChanged) { gGroups = {}; }
-			DOMManager.syncFolders(content);
-			DOMManager.syncImages(content, modeChanged);
-			elements = [
-				...Object.values(gFolders).map(entry => entry.element),
-				...Object.values(gImages).map(entry => entry.element),
-			];
+			elements = DOMManager.syncFlat(content, modeChanged);
 			contentElement.classList.toggle("grid-view", gViewMode === "grid");
 			contentElement.classList.toggle("list-view", gViewMode === "list");
 			contentElement.classList.remove("recursive-view");
@@ -106,129 +193,157 @@ class DOMManager {
 			empty.textContent = emptyText;
 			contentElement.replaceChildren(empty);
 		} else {
-			contentElement.replaceChildren(...elements);
+			DOMManager.setChildren(contentElement, elements);
 		}
 
 		if (rootChanged) {
-			gCollapsedGroups.clear();
 			window.scrollTo(0, 0);
 		}
+		if (gMarquee) { gMarquee.rects = null; }
 
 		DOMManager.pruneSelection();
 		DOMManager.updateToolbar();
 	}
 
-	static syncFolders(content) {
-		for (const entry of Object.values(gFolders)) {
-			entry.element.remove();
+	static syncFlat(content, modeChanged) {
+		const folderIds = Object.keys(content.folders);
+		const imageIds = Object.keys(content.images);
+		const nextFolders = {};
+		const nextImages = {};
+		const queue = [];
+
+		for (const id of folderIds) {
+			const previous = gFolders[id];
+			if (previous && !modeChanged) {
+				nextFolders[id] = previous;
+			} else {
+				queue.push({
+					id,
+					html: content.folders[id].html,
+					previous: previous || null,
+					isImage: false,
+					target: nextFolders,
+				});
+			}
 		}
-		gFolders = {};
-		for (const [folderId, folder] of Object.entries(content.folders)) {
-			gFolders[folderId] = {
-				element: DOMManager.htmlToDOM(folder.html),
-			};
+		for (const id of imageIds) {
+			const previous = gImages[id];
+			if (previous && !modeChanged) {
+				nextImages[id] = previous;
+			} else {
+				queue.push({
+					id,
+					html: content.images[id].html,
+					previous: previous || null,
+					isImage: true,
+					target: nextImages,
+				});
+			}
 		}
+
+		DOMManager.materialize(queue);
+
+		for (const [id, entry] of Object.entries(gFolders)) {
+			if (!nextFolders[id]) { DOMManager.release(entry.element); }
+		}
+		for (const [id, entry] of Object.entries(gImages)) {
+			if (!nextImages[id]) { DOMManager.release(entry.element); }
+		}
+
+		gFolders = nextFolders;
+		gImages = nextImages;
+
+		const elements = [];
+		for (const id of folderIds) { elements.push(nextFolders[id].element); }
+		for (const id of imageIds) { elements.push(nextImages[id].element); }
+		return elements;
 	}
 
-	static syncImages(content, modeChanged) {
-		const nextImages = {};
-		for (const [imageId, image] of Object.entries(content.images)) {
-			const previous = gImages[imageId];
-			let element;
-			if (previous && !modeChanged && image.status !== "refresh") {
-				element = previous.element;
-			} else {
-				if (previous) { previous.element.remove(); }
-				element = DOMManager.htmlToDOM(image.html);
-				if (previous) {
-					const imageDom = element.querySelector("img[data-src]");
-					if (imageDom) {
-						const separator = imageDom.dataset.src.includes("?") ? "&" : "?";
-						imageDom.dataset.src += separator + "cache=" + Date.now();
-					}
-				}
-				EventListener.observeImages(element);
-			}
-			nextImages[imageId] = { element };
-		}
-
-		for (const [imageId, entry] of Object.entries(gImages)) {
-			if (!nextImages[imageId]) { entry.element.remove(); }
-		}
-		gImages = nextImages;
+	static materialize(queue) {
+		if (queue.length === 0) { return; }
+		const elements = DOMManager.parseHTMLList(queue.map(item => item.html));
+		queue.forEach((item, index) => {
+			if (item.previous) { DOMManager.release(item.previous.element); }
+			const element = elements[index];
+			if (item.isImage) { EventListener.observeImages(element); }
+			item.target[item.id] = { element };
+		});
 	}
 
 	static syncRecursive(content, modeChanged) {
+		const groupEntries = Object.entries(content.groups || {});
 		const nextGroups = {};
 		const nextImages = {};
-		const sections = [];
+		const queue = [];
+		const plans = [];
 
-		for (const [groupId, group] of Object.entries(content.groups || {})) {
+		for (const [groupId, group] of groupEntries) {
 			const previousGroup = gGroups[groupId];
 			let section;
+			let bar;
 			let grid;
 			if (previousGroup && !modeChanged) {
 				section = previousGroup.section;
+				bar = previousGroup.bar;
 				grid = previousGroup.grid;
-				const oldBar = section.querySelector(".folder-bar");
-				const bar = DOMManager.htmlToDOM(group.barHtml);
-				if (oldBar) { oldBar.replaceWith(bar); }
-				else { section.prepend(bar); }
 			} else {
-				if (previousGroup) { previousGroup.section.remove(); }
+				if (previousGroup) { DOMManager.release(previousGroup.section); }
 				section = document.createElement("div");
 				section.className = "folder-group";
 				section.dataset.id = groupId;
-				const bar = DOMManager.htmlToDOM(group.barHtml);
+				bar = DOMManager.htmlToDOM(group.barHtml);
 				grid = document.createElement("div");
 				grid.className = "group-grid";
 				section.append(bar, grid);
 			}
 
-			const bar = section.querySelector(".folder-bar");
-			if (!bar) { continue; }
-			const collapsed = gCollapsedGroups.has(groupId);
-			section.classList.toggle("collapsed", collapsed);
-			DOMManager.setBarCollapsed(bar, collapsed);
-
-			const imageCount = Object.keys(group.images || {}).length;
-			const countElement = bar.querySelector(".folder-bar-count");
-			if (countElement) {
-				countElement.textContent = `${imageCount} image${imageCount === 1 ? "" : "s"}`;
-			}
-
-			const imageElements = [];
-			for (const [imageId, image] of Object.entries(group.images || {})) {
-				const previousImage = gImages[imageId];
-				let element;
-				if (previousImage && !modeChanged && image.status !== "refresh") {
-					element = previousImage.element;
+			const imageIds = Object.keys(group.images || {});
+			for (const imageId of imageIds) {
+				const previous = gImages[imageId];
+				if (previous && !modeChanged) {
+					nextImages[imageId] = previous;
 				} else {
-					if (previousImage) { previousImage.element.remove(); }
-					element = DOMManager.htmlToDOM(image.html);
-					if (previousImage) {
-						const imageDom = element.querySelector("img[data-src]");
-						if (imageDom) {
-							const separator = imageDom.dataset.src.includes("?") ? "&" : "?";
-							imageDom.dataset.src += separator + "cache=" + Date.now();
-						}
-					}
-					EventListener.observeImages(element);
+					queue.push({
+						id: imageId,
+						html: group.images[imageId].html,
+						previous: previous || null,
+						isImage: true,
+						target: nextImages,
+					});
 				}
-				nextImages[imageId] = { element };
-				imageElements.push(element);
 			}
-			grid.replaceChildren(...imageElements);
+			plans.push({ groupId, group, section, bar, grid, imageIds });
+		}
 
-			nextGroups[groupId] = { section, bar, grid };
-			sections.push(section);
+		DOMManager.materialize(queue);
+
+		const sections = [];
+		for (const plan of plans) {
+			const collapsed = gCollapsedGroups.has(plan.groupId);
+			plan.section.classList.toggle("collapsed", collapsed);
+			DOMManager.setBarCollapsed(plan.bar, collapsed);
+
+			const title = plan.bar.querySelector(".folder-bar-title");
+			if (title && typeof plan.group.label === "string") {
+				title.textContent = plan.group.label;
+			}
+			const countElement = plan.bar.querySelector(".folder-bar-count");
+			if (countElement) {
+				const count = plan.imageIds.length;
+				countElement.textContent = `${count} image${count === 1 ? "" : "s"}`;
+			}
+
+			const imageElements = plan.imageIds.map(id => nextImages[id].element);
+			DOMManager.setChildren(plan.grid, imageElements);
+			nextGroups[plan.groupId] = { section: plan.section, bar: plan.bar, grid: plan.grid };
+			sections.push(plan.section);
 		}
 
 		for (const [groupId, entry] of Object.entries(gGroups)) {
-			if (!nextGroups[groupId]) { entry.section.remove(); }
+			if (!nextGroups[groupId]) { DOMManager.release(entry.section); }
 		}
 		for (const [imageId, entry] of Object.entries(gImages)) {
-			if (!nextImages[imageId]) { entry.element.remove(); }
+			if (!nextImages[imageId]) { DOMManager.release(entry.element); }
 		}
 
 		gGroups = nextGroups;
@@ -243,6 +358,162 @@ class DOMManager {
 		if (arrow) {
 			arrow.src = collapsed ? arrow.dataset.chevronRight : arrow.dataset.chevronDown;
 		}
+	}
+
+	/** Apply batched size/time metadata without rebuilding elements. */
+	static applyMetadata(message) {
+		if (typeof message.generation === "number" && message.generation !== gGeneration) {
+			return;
+		}
+
+		const images = message.images || {};
+		for (const id of Object.keys(images)) {
+			const entry = gImages[id];
+			if (!entry) { continue; }
+			const meta = images[id];
+			const image = entry.element.querySelector("img[data-src]");
+			if (image) { DOMManager.applyImageMeta(image, meta); }
+			if (gViewMode === "list") {
+				DOMManager.setText(entry.element, ".col-size", formatGallerySize(meta.size));
+				DOMManager.setText(entry.element, ".col-mtime", formatGalleryDate(meta.mtime));
+				DOMManager.setText(entry.element, ".col-ctime", formatGalleryDate(meta.ctime));
+			}
+		}
+
+		const folders = message.folders || {};
+		if (gViewMode === "list") {
+			for (const id of Object.keys(folders)) {
+				const entry = gFolders[id];
+				if (!entry) { continue; }
+				DOMManager.setText(entry.element, ".col-mtime", formatGalleryDate(folders[id].mtime));
+				DOMManager.setText(entry.element, ".col-ctime", formatGalleryDate(folders[id].ctime));
+			}
+		}
+
+		if (message.done) { DOMManager.setLoading(false); }
+	}
+
+	static applyImageMeta(image, meta) {
+		let data;
+		try {
+			data = JSON.parse(image.dataset.meta || "{}");
+		} catch {
+			data = {};
+		}
+		data.size = meta.size;
+		data.mtime = meta.mtime;
+		data.ctime = meta.ctime;
+		image.dataset.meta = JSON.stringify(data);
+
+		if (meta.changed) {
+			DOMManager.reloadImage(image);
+			return;
+		}
+		// The element may not have been observed yet; point it at the real
+		// cache-busting timestamp before the image request starts.
+		if (image.classList.contains("unloaded") && image.dataset.src) {
+			image.dataset.src = DOMManager.withMtime(image.dataset.src, meta.mtime);
+		}
+	}
+
+	/** Add or update the `t=` cache key without duplicating query parameters. */
+	static withMtime(url, mtime) {
+		if (!mtime) { return url; }
+		if (/([?&])t=\d+/.test(url)) {
+			return url.replace(/([?&])t=\d+/, `$1t=${mtime}`);
+		}
+		const separator = url.includes("?") ? "&" : "?";
+		return `${url}${separator}t=${mtime}`;
+	}
+
+	static reloadImage(image) {
+		const current = image.dataset.src || image.getAttribute("src") || "";
+		if (!current) { return; }
+		const base = current.replace(/[?&]cache=\d+/, "");
+		const separator = base.includes("?") ? "&" : "?";
+		const next = `${base}${separator}cache=${Date.now()}`;
+		image.dataset.src = next;
+		// Restart the load when it already started (class stays "unloaded"
+		// until onload fires) so an in-flight stale request is discarded.
+		if (image.dataset.loading === "1" || !image.classList.contains("unloaded")) {
+			image.src = next;
+		}
+	}
+
+	static setText(element, selector, text) {
+		const node = element.querySelector(selector);
+		if (node) { node.textContent = text; }
+	}
+
+	/** Reorder existing elements to a new sort order without re-sending HTML. */
+	static applyOrder(message) {
+		if (typeof message.generation === "number" && message.generation !== gGeneration) {
+			return;
+		}
+		if (message.viewMode !== gViewMode) { return; }
+		const contentElement = document.querySelector(".gallery-content");
+		const fallback = () => DOMManager.requestContentDOMs();
+
+		if (gViewMode === "recursive") {
+			const groups = Array.isArray(message.groups) ? message.groups : null;
+			if (!groups) { return fallback(); }
+			let imageCount = 0;
+			for (const group of groups) {
+				if (!gGroups[group.id]) { return fallback(); }
+				for (const id of group.images) {
+					if (!gImages[id]) { return fallback(); }
+					imageCount++;
+				}
+			}
+			if (groups.length !== Object.keys(gGroups).length
+				|| imageCount !== Object.keys(gImages).length) {
+				return fallback();
+			}
+			if (groups.length === 0) { return; }
+
+			const nextGroups = {};
+			const nextImages = {};
+			for (const group of groups) {
+				const entry = gGroups[group.id];
+				const imageElements = [];
+				for (const id of group.images) {
+					nextImages[id] = gImages[id];
+					imageElements.push(gImages[id].element);
+				}
+				DOMManager.setChildren(entry.grid, imageElements);
+				nextGroups[group.id] = entry;
+			}
+			gGroups = nextGroups;
+			gImages = nextImages;
+			DOMManager.setChildren(contentElement, groups.map(group => nextGroups[group.id].section));
+		} else {
+			const folderIds = Array.isArray(message.folders) ? message.folders : [];
+			const imageIds = Array.isArray(message.images) ? message.images : [];
+			if (folderIds.length !== Object.keys(gFolders).length
+				|| imageIds.length !== Object.keys(gImages).length) {
+				return fallback();
+			}
+			if (folderIds.length === 0 && imageIds.length === 0) { return; }
+
+			const nextFolders = {};
+			const nextImages = {};
+			for (const id of folderIds) {
+				if (!gFolders[id]) { return fallback(); }
+				nextFolders[id] = gFolders[id];
+			}
+			for (const id of imageIds) {
+				if (!gImages[id]) { return fallback(); }
+				nextImages[id] = gImages[id];
+			}
+			gFolders = nextFolders;
+			gImages = nextImages;
+
+			const elements = [];
+			for (const id of folderIds) { elements.push(nextFolders[id].element); }
+			for (const id of imageIds) { elements.push(nextImages[id].element); }
+			DOMManager.setChildren(contentElement, elements);
+		}
+		if (gMarquee) { gMarquee.rects = null; }
 	}
 
 	static pruneSelection() {
@@ -297,23 +568,55 @@ class DOMManager {
 		};
 	}
 
+	static setElementSelected(id, selected) {
+		const entry = gImages[id] || gFolders[id];
+		if (entry) { entry.element.classList.toggle("selected", selected); }
+	}
+
+	/** Update selection by diffing against the previous set instead of scanning the DOM. */
+	static setSelection(next) {
+		const previous = gSelection;
+		let changed = false;
+		for (const id of previous) {
+			if (!next.has(id)) {
+				DOMManager.setElementSelected(id, false);
+				changed = true;
+			}
+		}
+		for (const id of next) {
+			if (!previous.has(id)) {
+				DOMManager.setElementSelected(id, true);
+				changed = true;
+			}
+		}
+		gSelection = next;
+		if (changed) { DOMManager.updateSelectionInfo(); }
+	}
+
+	static updateSelectionInfo() {
+		const selectionInfo = document.querySelector(".toolbar .selection-info");
+		const selectedCount = gSelection.size;
+		const { folders: folderCount, images: imageCount } = DOMManager.getCounts();
+		if (selectionInfo) {
+			if (selectedCount > 0) {
+				selectionInfo.textContent = `${selectedCount} selected`;
+			} else {
+				selectionInfo.textContent = [
+					`${folderCount} folder${folderCount === 1 ? "" : "s"}`,
+					`${imageCount} image${imageCount === 1 ? "" : "s"}`,
+				].join(", ");
+			}
+		}
+		const deleteButton = document.querySelector(".toolbar .delete-button");
+		if (deleteButton) { deleteButton.disabled = selectedCount === 0; }
+	}
+
+	/** Full selection sync, used after content changes. */
 	static updateSelectionUI() {
 		for (const element of document.querySelectorAll(".gallery-item")) {
 			element.classList.toggle("selected", gSelection.has(element.dataset.id));
 		}
-
-		const selectionInfo = document.querySelector(".toolbar .selection-info");
-		const selectedCount = gSelection.size;
-		const { folders: folderCount, images: imageCount } = DOMManager.getCounts();
-		if (selectedCount > 0) {
-			selectionInfo.textContent = `${selectedCount} selected`;
-		} else {
-			selectionInfo.textContent = [
-				`${folderCount} folder${folderCount === 1 ? "" : "s"}`,
-				`${imageCount} image${imageCount === 1 ? "" : "s"}`,
-			].join(", ");
-		}
-		document.querySelector(".toolbar .delete-button").disabled = selectedCount === 0;
+		DOMManager.updateSelectionInfo();
 	}
 }
 
@@ -336,7 +639,10 @@ class EventListener {
 			"click", EventListener.navigateUp
 		);
 		document.querySelector(".toolbar .refresh-button").addEventListener(
-			"click", () => vscode.postMessage({ command: "POST.gallery.refresh" })
+			"click", () => {
+				DOMManager.setLoading(true);
+				vscode.postMessage({ command: "POST.gallery.refresh" });
+			}
 		);
 		document.querySelector(".toolbar .delete-button").addEventListener(
 			"click", EventListener.deleteSelection
@@ -372,11 +678,15 @@ class EventListener {
 		window.addEventListener("blur", () => {
 			if (gMarquee) { EventListener.onMarqueeUp(); }
 		});
+		window.addEventListener("resize", () => {
+			if (gMarquee) { gMarquee.rects = null; }
+		});
 
 		EventListener.observeImages(content);
 	}
 
 	static observeImages(root) {
+		if (!root || !root.querySelectorAll) { return; }
 		const images = root.matches && root.matches("img[data-src].unloaded")
 			? [root]
 			: root.querySelectorAll("img[data-src].unloaded");
@@ -385,15 +695,37 @@ class EventListener {
 		}
 	}
 
+	static unobserveImages(root) {
+		if (!root || !root.querySelectorAll) { return; }
+		const images = root.matches && root.matches("img[data-src]")
+			? [root]
+			: root.querySelectorAll("img[data-src]");
+		for (const image of images) {
+			imageObserver.unobserve(image);
+		}
+	}
+
 	/* ------------------------------ selection ------------------------------ */
 
-	static getVisibleItems() {
-		return [...document.querySelectorAll(".gallery-content .gallery-item")]
-			.filter(element => element.getClientRects().length > 0);
+	/** Visible items in DOM order; collapsed recursive groups are excluded. */
+	static getVisibleItemElements() {
+		const elements = [];
+		if (gViewMode === "recursive") {
+			for (const groupId of Object.keys(gGroups)) {
+				if (gCollapsedGroups.has(groupId)) { continue; }
+				for (const element of gGroups[groupId].grid.children) {
+					elements.push(element);
+				}
+			}
+			return elements;
+		}
+		for (const entry of Object.values(gFolders)) { elements.push(entry.element); }
+		for (const entry of Object.values(gImages)) { elements.push(entry.element); }
+		return elements;
 	}
 
 	static getItemOrder() {
-		return EventListener.getVisibleItems().map(element => element.dataset.id);
+		return EventListener.getVisibleItemElements().map(element => element.dataset.id);
 	}
 
 	static onContentClick(event) {
@@ -405,9 +737,8 @@ class EventListener {
 		const item = event.target.closest(".gallery-item");
 		if (!item) {
 			if (!(event.ctrlKey || event.metaKey || event.shiftKey)) {
-				gSelection.clear();
+				DOMManager.setSelection(new Set());
 				gAnchorId = null;
-				DOMManager.updateSelectionUI();
 			}
 			return;
 		}
@@ -420,27 +751,27 @@ class EventListener {
 			const anchorIndex = order.indexOf(gAnchorId);
 			const targetIndex = order.indexOf(itemId);
 			if (anchorIndex >= 0 && targetIndex >= 0) {
-				if (!additive) { gSelection.clear(); }
+				const next = new Set(additive ? gSelection : []);
 				const start = Math.min(anchorIndex, targetIndex);
 				const end = Math.max(anchorIndex, targetIndex);
 				for (let index = start; index <= end; index++) {
-					gSelection.add(order[index]);
+					next.add(order[index]);
 				}
-				DOMManager.updateSelectionUI();
+				DOMManager.setSelection(next);
 				return;
 			}
 		}
 
 		if (additive) {
-			if (gSelection.has(itemId)) { gSelection.delete(itemId); }
-			else { gSelection.add(itemId); }
+			const next = new Set(gSelection);
+			if (next.has(itemId)) { next.delete(itemId); }
+			else { next.add(itemId); }
 			gAnchorId = itemId;
+			DOMManager.setSelection(next);
 		} else {
-			gSelection.clear();
-			gSelection.add(itemId);
 			gAnchorId = itemId;
+			DOMManager.setSelection(new Set([itemId]));
 		}
-		DOMManager.updateSelectionUI();
 	}
 
 	static onFolderBarClick(event) {
@@ -455,6 +786,7 @@ class EventListener {
 		else { gCollapsedGroups.delete(groupId); }
 		section.classList.toggle("collapsed", collapsed);
 		DOMManager.setBarCollapsed(bar, collapsed);
+		if (gMarquee) { gMarquee.rects = null; }
 	}
 
 	static setAllGroupsCollapsed(collapsed) {
@@ -464,6 +796,7 @@ class EventListener {
 			entry.section.classList.toggle("collapsed", collapsed);
 			DOMManager.setBarCollapsed(entry.bar, collapsed);
 		}
+		if (gMarquee) { gMarquee.rects = null; }
 	}
 
 	static onContentDoubleClick(event) {
@@ -491,9 +824,8 @@ class EventListener {
 	static startMarquee(event) {
 		const additive = event.ctrlKey || event.metaKey;
 		if (!additive) {
-			gSelection.clear();
+			DOMManager.setSelection(new Set());
 			gAnchorId = null;
-			DOMManager.updateSelectionUI();
 		}
 
 		const element = document.createElement("div");
@@ -510,6 +842,7 @@ class EventListener {
 			moved: false,
 			element,
 			scrollTimer: undefined,
+			rects: null,
 		};
 		gMarquee.scrollTimer = setInterval(EventListener.onMarqueeScroll, 30);
 		window.addEventListener("mousemove", EventListener.onMarqueeMove);
@@ -542,30 +875,55 @@ class EventListener {
 		EventListener.updateMarquee();
 	}
 
+	/** Measure item rectangles once in document coordinates, then reuse them. */
+	static measureItemRects() {
+		const scrollX = window.scrollX;
+		const scrollY = window.scrollY;
+		const rects = [];
+		for (const element of EventListener.getVisibleItemElements()) {
+			const rect = element.getBoundingClientRect();
+			if (rect.width === 0 && rect.height === 0) { continue; }
+			rects.push({
+				id: element.dataset.id,
+				left: rect.left + scrollX,
+				top: rect.top + scrollY,
+				right: rect.right + scrollX,
+				bottom: rect.bottom + scrollY,
+			});
+		}
+		return rects;
+	}
+
 	static updateMarquee() {
 		if (!gMarquee) { return; }
-		const x1 = Math.min(gMarquee.startX, gMarquee.lastX);
-		const x2 = Math.max(gMarquee.startX, gMarquee.lastX);
-		const y1 = Math.min(gMarquee.startY, gMarquee.lastY);
-		const y2 = Math.max(gMarquee.startY, gMarquee.lastY);
+		if (!gMarquee.rects) { gMarquee.rects = EventListener.measureItemRects(); }
+
+		const clientX1 = Math.min(gMarquee.startX, gMarquee.lastX);
+		const clientX2 = Math.max(gMarquee.startX, gMarquee.lastX);
+		const clientY1 = Math.min(gMarquee.startY, gMarquee.lastY);
+		const clientY2 = Math.max(gMarquee.startY, gMarquee.lastY);
 
 		const element = gMarquee.element;
-		element.style.left = `${x1}px`;
-		element.style.top = `${y1}px`;
-		element.style.width = `${x2 - x1}px`;
-		element.style.height = `${y2 - y1}px`;
+		element.style.left = `${clientX1}px`;
+		element.style.top = `${clientY1}px`;
+		element.style.width = `${clientX2 - clientX1}px`;
+		element.style.height = `${clientY2 - clientY1}px`;
+
+		const scrollX = window.scrollX;
+		const scrollY = window.scrollY;
+		const x1 = clientX1 + scrollX;
+		const x2 = clientX2 + scrollX;
+		const y1 = clientY1 + scrollY;
+		const y2 = clientY2 + scrollY;
 
 		const selection = new Set(gMarquee.initial);
-		for (const item of document.querySelectorAll(".gallery-item")) {
-			if (item.getClientRects().length === 0) { continue; }
-			const rect = item.getBoundingClientRect();
+		for (const rect of gMarquee.rects) {
 			if (rect.right >= x1 && rect.left <= x2
 				&& rect.bottom >= y1 && rect.top <= y2) {
-				selection.add(item.dataset.id);
+				selection.add(rect.id);
 			}
 		}
-		gSelection = selection;
-		DOMManager.updateSelectionUI();
+		DOMManager.setSelection(selection);
 	}
 
 	static onMarqueeUp() {
@@ -575,7 +933,7 @@ class EventListener {
 		window.removeEventListener("mousemove", EventListener.onMarqueeMove);
 		if (!gMarquee.moved) {
 			if (!gMarquee.additive) {
-				gSelection.clear();
+				DOMManager.setSelection(new Set());
 				gAnchorId = null;
 			}
 		} else {
@@ -583,13 +941,12 @@ class EventListener {
 			gSuppressClickUntil = Date.now() + 250;
 		}
 		gMarquee = null;
-		DOMManager.updateSelectionUI();
+		DOMManager.updateSelectionInfo();
 	}
 
 	static selectAll() {
-		gSelection = new Set(EventListener.getItemOrder());
+		DOMManager.setSelection(new Set(EventListener.getItemOrder()));
 		gAnchorId = null;
-		DOMManager.updateSelectionUI();
 	}
 
 	/* ------------------------------ drag & drop ------------------------------ */
@@ -601,10 +958,8 @@ class EventListener {
 			return;
 		}
 		if (!gSelection.has(item.dataset.id)) {
-			gSelection.clear();
-			gSelection.add(item.dataset.id);
 			gAnchorId = item.dataset.id;
-			DOMManager.updateSelectionUI();
+			DOMManager.setSelection(new Set([item.dataset.id]));
 		}
 
 		gDragIds = new Set(gSelection);
@@ -702,6 +1057,15 @@ class EventListener {
 			sizeString = (data.size / Math.pow(1024, power)).toFixed(2) + " " + unit;
 		}
 
+		// Metadata streams in after the first paint; do not show bogus
+		// "0 bytes / 1970" values before the first stat batch arrives.
+		if (!data.size && !data.mtime && !data.ctime) {
+			return [
+				`Dimensions: ${image.naturalWidth} x ${image.naturalHeight}`,
+				`Type: ${data.ext}`,
+			].join("\n");
+		}
+
 		const dateOptions = {
 			year: "numeric",
 			month: "long",
@@ -753,6 +1117,7 @@ class EventListener {
 
 	static setViewMode(viewMode) {
 		if (viewMode === gViewMode) { return; }
+		DOMManager.setLoading(true);
 		vscode.postMessage({
 			command: "POST.gallery.setViewMode",
 			viewMode,
@@ -761,10 +1126,12 @@ class EventListener {
 
 	static navigateUp() {
 		if (!gRoot.canGoUp) { return; }
+		DOMManager.setLoading(true);
 		vscode.postMessage({ command: "POST.gallery.navigateUp" });
 	}
 
 	static navigate(folderId) {
+		DOMManager.setLoading(true);
 		vscode.postMessage({
 			command: "POST.gallery.navigate",
 			folderId,
@@ -804,9 +1171,8 @@ class EventListener {
 		}
 		if (event.key === "Escape") {
 			event.preventDefault();
-			gSelection.clear();
+			DOMManager.setSelection(new Set());
 			gAnchorId = null;
-			DOMManager.updateSelectionUI();
 			return;
 		}
 		if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "a") {

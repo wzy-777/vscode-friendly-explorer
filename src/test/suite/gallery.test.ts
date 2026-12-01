@@ -13,7 +13,7 @@ function image(name: string, overrides: Partial<TImage> = {}): TImage {
 		size: 100,
 		mtime: 1000,
 		ctime: 1000,
-		status: "",
+		statsLoaded: true,
 		...overrides,
 	};
 }
@@ -25,6 +25,7 @@ function folder(name: string): TSubfolder {
 		name,
 		mtime: 1000,
 		ctime: 1000,
+		statsLoaded: true,
 	};
 }
 
@@ -143,5 +144,23 @@ suite('wzy-777.friendly-explorer: Gallery Test Suite', () => {
 
 		const result = sorter.sort({ folders: [], images }, 'size', false);
 		assert.deepEqual(result.images.map(item => item.name), ['a.jpg', 'b.jpg', 'c.jpg']);
+	});
+
+	test('CustomSorter.sort(): entries with unknown metadata sort last', () => {
+		const sorter = new CustomSorter();
+		const images = [
+			image('unknown.jpg', { size: 999, statsLoaded: false }),
+			image('small.jpg', { size: 10 }),
+			image('large.jpg', { size: 300 }),
+		];
+
+		assert.deepEqual(
+			sorter.sort({ folders: [], images }, 'size', true).images.map(item => item.name),
+			['small.jpg', 'large.jpg', 'unknown.jpg'],
+		);
+		assert.deepEqual(
+			sorter.sort({ folders: [], images }, 'size', false).images.map(item => item.name),
+			['large.jpg', 'small.jpg', 'unknown.jpg'],
+		);
 	});
 });

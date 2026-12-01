@@ -70,9 +70,14 @@ type TItem = {
 	uri: vscode.Uri,
 };
 
+/** How many stat requests are in flight at once. Keeps the file-service RPC channel responsive. */
+const STAT_CONCURRENCY = 32;
+/** How many stat results are grouped into one metadata message to the webview. */
+const STAT_BATCH_SIZE = 200;
+
 class GalleryWebview {
 	private readonly customSorter = new CustomSorter();
-	private contents!: TFolder;
+	private contents: TFolder | undefined;
 	private recursiveGroups: TImageGroup[] = [];
 	private viewMode: TViewMode = "grid";
 	private panel!: vscode.WebviewPanel;
@@ -84,7 +89,16 @@ class GalleryWebview {
 	private refreshQueued = false;
 	private disposed = false;
 	private navigationQueue: Promise<void> = Promise.resolve();
+	private navigationPending = 0;
 	private contentGeneration = 0;
+	private contentsGeneration = 0;
+	private contentsReady: Promise<void> = Promise.resolve();
+	private scanCancellation: vscode.CancellationTokenSource | undefined;
+	private changedUris = new Set<string>();
+	private knownMtimes = new Map<string, number>();
+	private statsGeneration = -1;
+	private contentPosted = false;
+	private htmlProvider: HTMLProvider | undefined;
 
 	constructor(
 		private readonly context: vscode.ExtensionContext,
@@ -117,25 +131,30 @@ class GalleryWebview {
 	}
 
 	private getActiveImages(): TImage[] {
-		return this.viewMode === "recursive"
-			? this.recursiveGroups.flatMap(group => group.images)
-			: this.contents.images;
+		if (this.viewMode === "recursive") {
+			return this.recursiveGroups.flatMap(group => group.images);
+		}
+		return this.contents?.images ?? [];
 	}
 
 	private getActiveFolderCount() {
-		return this.viewMode === "recursive"
-			? this.recursiveGroups.length
-			: this.contents.subfolders.length;
+		if (this.viewMode === "recursive") { return this.recursiveGroups.length; }
+		return this.contents?.subfolders.length ?? 0;
 	}
 
 	private findImageById(itemId: unknown) {
 		return this.getActiveImages().find(image => image.id === itemId);
 	}
 
+	private getProvider(webview: vscode.Webview) {
+		if (!this.htmlProvider) {
+			this.htmlProvider = new HTMLProvider(this.context, webview);
+		}
+		return this.htmlProvider;
+	}
+
 	public async createPanel() {
 		const startTime = Date.now();
-		const folder = await utils.readFolder(this.rootUri);
-		this.contents = this.sortFolder(folder);
 
 		vscode.commands.executeCommand('setContext', 'ext.viewType', 'fexp.gallery');
 		const localResourceRoots = [this.context.extensionUri, this.rootUri];
@@ -161,14 +180,39 @@ class GalleryWebview {
 		this.panel.onDidDispose(() => this.dispose(), undefined, this.disposables);
 		this.createFileWatcher();
 
-		const imageSizeStat = utils.getImageSizeStat(this.contents.images);
-		reporter.sendTelemetryEvent('gallery.createPanel', {}, {
-			"duration": Date.now() - startTime,
-			"folderCount": this.contents.subfolders.length,
-			"imageCount": imageSizeStat.count,
-			"imageSizeMean": imageSizeStat.mean,
-			"imageSizeStd": imageSizeStat.std,
-		});
+		// Do not block the panel on a full scan: show the loading state and
+		// start listing immediately. The webview asks for content when ready.
+		this.contentsReady = this.loadInitialContents(startTime);
+	}
+
+	/**
+	 * Fast first phase: one readDirectory call, no per-entry stat. Metadata is
+	 * streamed later by startStats().
+	 */
+	private async loadInitialContents(startTime: number) {
+		const generation = ++this.contentGeneration;
+		try {
+			const folder = await utils.readFolder(this.rootUri);
+			if (this.disposed || generation !== this.contentGeneration) { return; }
+
+			this.contents = this.sortFolder(folder);
+			this.contentsGeneration = generation;
+
+			// Size statistics are reported by gallery.statsLoaded once the
+			// background stat pass finishes; they are unknown here by design.
+			reporter.sendTelemetryEvent('gallery.createPanel', {}, {
+				"duration": Date.now() - startTime,
+				"folderCount": this.contents.subfolders.length,
+				"imageCount": this.contents.images.length,
+			});
+		} catch (error) {
+			// Keep the panel usable instead of leaving it stuck on "Loading…".
+			if (!this.disposed && generation === this.contentGeneration) {
+				this.contents = utils.createFolderStub(this.rootUri);
+				this.contentsGeneration = generation;
+			}
+			this.showError(error);
+		}
 	}
 
 	private async messageListener(message: Record<string, any>, webview: vscode.Webview) {
@@ -195,6 +239,8 @@ class GalleryWebview {
 			}
 
 			case "POST.gallery.requestSort": {
+				await this.contentsReady;
+				if (this.disposed || !this.contents) { return; }
 				const valueName = this.validSortValue(message.valueName);
 				const ascending = typeof message.ascending === "boolean"
 					? message.ascending : this.customSorter.ascending;
@@ -209,32 +255,54 @@ class GalleryWebview {
 					'valueName': this.customSorter.valueName,
 					'ascending': this.customSorter.ascending.toString(),
 				});
-				this.postContent(webview);
+				// Send only the new order: the webview reuses the elements it
+				// already has instead of receiving all item HTML again.
+				this.postOrder(webview);
 				break;
 			}
 
-			case "POST.gallery.requestContentDOMs":
-				this.postContent(webview);
+			case "POST.gallery.requestContentDOMs": {
+				await this.contentsReady;
+				if (this.disposed) { return; }
+				if (!this.postContent(webview)) { return; }
+				this.startStats(webview, this.contentGeneration);
 				this.sendContentTelemetry(telemetryPrefix);
 				break;
+			}
 
 			case "POST.gallery.setViewMode": {
-				this.viewMode = message.viewMode === "list" ? "list"
+				const nextMode: TViewMode = message.viewMode === "list" ? "list"
 					: message.viewMode === "recursive" ? "recursive" : "grid";
+				const previousMode = this.viewMode;
+				this.viewMode = nextMode;
 				reporter.sendTelemetryEvent(`${telemetryPrefix}.setViewMode`, {
 					'viewMode': this.viewMode,
 				});
-				this.createFileWatcher();
-				await this.refresh(webview);
+				await this.contentsReady;
+				if (this.disposed) { return; }
+
+				const crossesRecursive = (previousMode === "recursive") !== (nextMode === "recursive");
+				if (crossesRecursive) {
+					// The recursive view needs a different scan and watcher glob.
+					this.createFileWatcher();
+					await this.refresh(webview);
+				} else if ((previousMode === "grid" || previousMode === "list")
+					&& (nextMode === "grid" || nextMode === "list")) {
+					// grid <-> list share the same data; just re-render.
+					// If the first response has not gone out yet, the pending
+					// requestContentDOMs will render in the new mode.
+					if (this.contentPosted) { this.postContent(webview); }
+				}
 				break;
 			}
 
 			case "POST.gallery.navigate": {
 				const folderId = message.folderId;
 				this.queueNavigation(webview, async () => {
-					const folder = this.contents.subfolders.find(folder => folder.id === folderId)
+					const folder = this.contents?.subfolders.find(folder => folder.id === folderId)
 						?? this.recursiveGroups.find(group => group.id === folderId);
 					if (folder) { await this.navigateTo(folder.uri, webview, "into"); }
+					else { this.postError(webview); } // the entry vanished; clear the loading state
 				});
 				break;
 			}
@@ -250,6 +318,10 @@ class GalleryWebview {
 
 			case "POST.gallery.refresh":
 				reporter.sendTelemetryEvent(`${telemetryPrefix}.refresh`);
+				// Let an in-flight user navigation finish first instead of
+				// cancelling it with a full rescan of the previous folder.
+				await this.navigationQueue;
+				if (this.disposed) { return; }
 				await this.refresh(webview);
 				break;
 
@@ -272,41 +344,64 @@ class GalleryWebview {
 			|| value === "ctime" || value === "mtime") ? value : undefined;
 	}
 
+	private isStatDependentSort(valueName: TSortValue) {
+		return valueName === "size" || valueName === "mtime" || valueName === "ctime";
+	}
+
 	private queueNavigation(webview: vscode.Webview, action: () => Promise<void>) {
+		if (this.disposed) { return; }
+		this.navigationPending++;
 		this.navigationQueue = this.navigationQueue
 			.then(action)
-			.catch(error => this.showError(error));
+			.catch(error => this.showError(error))
+			.then(() => {
+				this.navigationPending--;
+				this.drainQueuedRefresh();
+			});
+	}
+
+	/** Run a refresh that was deferred because a navigation was in flight. */
+	private drainQueuedRefresh() {
+		if (!this.refreshQueued || this.disposed || this.navigationPending > 0) { return; }
+		this.refreshQueued = false;
+		void this.refresh(this.panel.webview);
 	}
 
 	private sendContentTelemetry(telemetryPrefix: string) {
-		const imageSizeStat = utils.getImageSizeStat(this.getActiveImages());
+		const images = this.getActiveImages();
+		// Size statistics are reported by gallery.statsLoaded once the stat
+		// pass finishes; they are unknown at first-content time.
 		reporter.sendTelemetryEvent(`${telemetryPrefix}.requestContentDOMs`, {}, {
 			"folderCount": this.getActiveFolderCount(),
-			"imageCount": imageSizeStat.count,
-			"imageSizeMean": imageSizeStat.mean,
-			"imageSizeStd": imageSizeStat.std,
+			"imageCount": images.length,
 		});
 	}
 
+	/**
+	 * Post the current listing (names/ids only for the first response). Returns
+	 * false when the data no longer matches the active generation.
+	 */
 	private postContent(webview: vscode.Webview) {
+		if (this.disposed || !this.contents) { return false; }
+		if (this.contentsGeneration !== this.contentGeneration) { return false; }
 		if (this.viewMode === "recursive") {
 			this.postRecursiveContent(webview);
-			return;
+			this.contentPosted = true;
+			return true;
 		}
 
-		const provider = new HTMLProvider(this.context, webview);
+		const provider = this.getProvider(webview);
 		const folders = Object.fromEntries(this.contents.subfolders.map(folder => [folder.id, {
-			status: "",
 			html: provider.folderItemHTML(folder, this.viewMode),
 		}]));
 		const images = Object.fromEntries(this.contents.images.map(image => [image.id, {
-			status: image.status,
 			html: provider.imageItemHTML(image, this.viewMode),
 		}]));
 
 		webview.postMessage({
 			command: "POST.gallery.responseContentDOMs",
 			content: JSON.stringify({
+				generation: this.contentGeneration,
 				root: {
 					name: this.contents.name,
 					path: this.contents.path,
@@ -321,18 +416,19 @@ class GalleryWebview {
 				images,
 			}),
 		});
-
-		for (const image of this.contents.images) { image.status = ""; }
+		this.contentPosted = true;
+		return true;
 	}
 
 	private postRecursiveContent(webview: vscode.Webview) {
-		const provider = new HTMLProvider(this.context, webview);
+		if (!this.contents) { return; }
+		const provider = this.getProvider(webview);
 		const groups = Object.fromEntries(this.recursiveGroups.map(group => {
 			const label = utils.getRelativeFolderLabel(this.rootUri, group.uri);
 			return [group.id, {
 				barHtml: provider.folderBarHTML(group, label),
+				label,
 				images: Object.fromEntries(group.images.map(image => [image.id, {
-					status: image.status,
 					html: provider.imageItemHTML(image, "grid"),
 				}])),
 			}];
@@ -341,6 +437,7 @@ class GalleryWebview {
 		webview.postMessage({
 			command: "POST.gallery.responseContentDOMs",
 			content: JSON.stringify({
+				generation: this.contentGeneration,
 				root: {
 					name: this.contents.name,
 					path: this.contents.path,
@@ -356,106 +453,290 @@ class GalleryWebview {
 				groups,
 			}),
 		});
+	}
 
-		for (const group of this.recursiveGroups) {
-			for (const image of group.images) { image.status = ""; }
+	/** Send the current sort order; the webview reorders its existing elements. */
+	private postOrder(webview: vscode.Webview) {
+		if (this.disposed) { return; }
+		if (this.viewMode === "recursive") {
+			webview.postMessage({
+				command: "POST.gallery.responseOrder",
+				generation: this.contentGeneration,
+				viewMode: this.viewMode,
+				folders: [],
+				images: [],
+				groups: this.recursiveGroups.map(group => ({
+					id: group.id,
+					images: group.images.map(image => image.id),
+				})),
+			});
+			return;
 		}
+		if (!this.contents) { return; }
+		webview.postMessage({
+			command: "POST.gallery.responseOrder",
+			generation: this.contentGeneration,
+			viewMode: this.viewMode,
+			folders: this.contents.subfolders.map(folder => folder.id),
+			images: this.contents.images.map(image => image.id),
+			groups: [],
+		});
 	}
 
 	private async refresh(webview: vscode.Webview) {
 		if (this.disposed) { return; }
+		// Let user navigation win: defer the rescan until the queue drains.
+		if (this.navigationPending > 0) {
+			this.refreshQueued = true;
+			return;
+		}
 		if (this.refreshing) {
 			this.refreshQueued = true;
 			return;
 		}
 		this.refreshing = true;
+		const generation = ++this.contentGeneration;
 		const rootUri = this.rootUri;
-		const viewMode = this.viewMode;
-		const generation = this.contentGeneration;
+		const recursive = this.viewMode === "recursive";
+		const token = this.beginScan();
+		// Snapshot pending watcher changes. Events that arrive during this scan
+		// are collected in a fresh set and trigger the next refresh.
+		const changedSnapshot = this.changedUris;
+		this.changedUris = new Set();
+		const restoreChanged = () => {
+			for (const uri of changedSnapshot) { this.changedUris.add(uri); }
+		};
 		const isStale = () => this.disposed
-			|| viewMode !== this.viewMode
 			|| generation !== this.contentGeneration
+			|| recursive !== (this.viewMode === "recursive")
 			|| rootUri.toString() !== this.rootUri.toString();
 		try {
-			if (viewMode === "recursive") {
-				const groups = await utils.readRecursiveGroups(rootUri);
-				if (isStale()) { return; }
-
-				const previous = new Map<string, TImage>();
-				for (const group of this.recursiveGroups) {
-					for (const image of group.images) { previous.set(image.id, image); }
-				}
-				for (const group of groups) {
-					for (const image of group.images) {
-						const old = previous.get(image.id);
-						if (old && old.mtime !== image.mtime) { image.status = "refresh"; }
-					}
-				}
+			const previousMtimes = this.getPreviousImageMtimes();
+			if (recursive) {
+				const groups = await utils.readRecursiveGroups(rootUri, token);
+				if (isStale()) { restoreChanged(); return; }
 				this.recursiveGroups = this.customSorter.sortRecursive(groups);
-				this.postContent(webview);
+				this.contentsGeneration = generation;
+				if (this.postContent(webview)) {
+					this.startStats(webview, generation, previousMtimes, changedSnapshot);
+				}
 			} else {
 				const folder = await utils.readFolder(rootUri);
-				if (isStale()) { return; }
-
-				const previous = new Map(this.contents.images.map(image => [image.id, image]));
-				for (const image of folder.images) {
-					const old = previous.get(image.id);
-					if (old && old.mtime !== image.mtime) { image.status = "refresh"; }
-				}
+				if (isStale()) { restoreChanged(); return; }
 				this.contents = this.sortFolder(folder);
-				this.postContent(webview);
+				this.contentsGeneration = generation;
+				if (this.postContent(webview)) {
+					this.startStats(webview, generation, previousMtimes, changedSnapshot);
+				}
 			}
 		} catch (error) {
-			this.showError(error);
+			restoreChanged();
+			if (!token.isCancellationRequested) {
+				if (generation === this.contentGeneration) {
+					this.resyncAfterFailedScan(webview, generation);
+				}
+				this.showError(error);
+			}
 		} finally {
 			this.refreshing = false;
-			if (this.refreshQueued && !this.disposed) {
-				this.refreshQueued = false;
-				void this.refresh(webview);
-			}
+			this.drainQueuedRefresh();
 		}
 	}
 
+	private getPreviousImageMtimes() {
+		const mtimes = new Map<string, number>();
+		for (const image of this.getActiveImages()) {
+			if (image.statsLoaded) { mtimes.set(image.id, image.mtime); }
+		}
+		return mtimes;
+	}
+
+	/**
+	 * Stat the active entries in the background and stream metadata in batches.
+	 * Stats do not block the panel or navigation; a newer generation cancels them.
+	 */
+	private startStats(
+		webview: vscode.Webview,
+		generation: number,
+		previousMtimes?: Map<string, number>,
+		forceChangedUris?: Set<string>,
+	) {
+		if (this.disposed || generation !== this.contentGeneration) { return; }
+		if (this.statsGeneration === generation) { return; }
+		this.statsGeneration = generation;
+
+		const viewMode = this.viewMode;
+		const images = this.getActiveImages();
+		const folders = viewMode === "recursive" ? [] : (this.contents?.subfolders ?? []);
+		const imageById = new Map(images.map(image => [image.id, image]));
+		const folderById = new Map(folders.map(folder => [folder.id, folder]));
+		const targets: utils.TStatTarget[] = [
+			...images.map(image => ({ id: image.id, kind: "image" as const, uri: image.uri })),
+			...folders.map(folder => ({ id: folder.id, kind: "folder" as const, uri: folder.uri })),
+		];
+		const isCancelled = () => this.disposed || generation !== this.contentGeneration;
+		const wasChanged = (image: TImage) => (forceChangedUris !== undefined
+			&& forceChangedUris.size > 0
+			&& forceChangedUris.has(image.uri.toString()));
+		const startedAt = Date.now();
+
+		void utils.statAll(targets, (results, done) => {
+			if (isCancelled()) { return; }
+
+			const imageMetadata: Record<string, {
+				size: number, mtime: number, ctime: number, changed: boolean,
+			}> = {};
+			const folderMetadata: Record<string, { mtime: number, ctime: number }> = {};
+
+			for (const result of results) {
+				if (!result.stat) { continue; }
+				if (result.kind === "image") {
+					const image = imageById.get(result.id);
+					if (!image) { continue; }
+					// Known mtimes survive scans whose stat pass was interrupted,
+					// so an external edit is still detected on the next refresh.
+					const previousMtime = previousMtimes?.get(image.id)
+						?? this.knownMtimes.get(image.id);
+					image.size = result.stat.size;
+					image.mtime = result.stat.mtime;
+					image.ctime = result.stat.ctime;
+					image.statsLoaded = true;
+					this.knownMtimes.set(image.id, image.mtime);
+					imageMetadata[image.id] = {
+						size: image.size,
+						mtime: image.mtime,
+						ctime: image.ctime,
+						changed: wasChanged(image)
+							|| (previousMtime !== undefined && previousMtime !== image.mtime),
+					};
+				} else {
+					const folder = folderById.get(result.id);
+					if (!folder) { continue; }
+					folder.mtime = result.stat.mtime;
+					folder.ctime = result.stat.ctime;
+					folder.statsLoaded = true;
+					folderMetadata[folder.id] = {
+						mtime: folder.mtime,
+						ctime: folder.ctime,
+					};
+				}
+			}
+
+			webview.postMessage({
+				command: "POST.gallery.responseMetadata",
+				generation,
+				images: imageMetadata,
+				folders: folderMetadata,
+				done,
+			});
+			if (!done) { return; }
+
+			// Size/time sorts depend on the metadata that just finished loading.
+			if (this.isStatDependentSort(this.customSorter.valueName)) {
+				if (viewMode === "recursive") {
+					this.recursiveGroups = this.customSorter.sortRecursive(this.recursiveGroups);
+				} else if (this.contents) {
+					this.contents = this.sortFolder(this.contents);
+				}
+				this.postOrder(webview);
+			}
+
+			const imageSizeStat = utils.getImageSizeStat(
+				images.filter(image => image.statsLoaded)
+			);
+			reporter.sendTelemetryEvent("gallery.statsLoaded", { "viewMode": viewMode }, {
+				"duration": Date.now() - startedAt,
+				"folderCount": folders.length,
+				"imageCount": images.length,
+				"imageSizeMean": imageSizeStat.mean,
+				"imageSizeStd": imageSizeStat.std,
+			});
+		}, {
+			concurrency: STAT_CONCURRENCY,
+			batchSize: STAT_BATCH_SIZE,
+			isCancelled,
+		}).catch(error => this.showError(error));
+	}
+
 	private async navigateTo(uri: vscode.Uri, webview: vscode.Webview, direction: "into" | "up") {
+		if (this.disposed) { return; }
+		const generation = ++this.contentGeneration;
+		const token = this.beginScan();
+		const recursive = this.viewMode === "recursive";
+		const changedSnapshot = new Set(this.changedUris);
+		const previousMtimes = this.getPreviousImageMtimes();
+		this.clearScheduledRefresh();
+
 		let folder: TFolder;
 		let groups: TImageGroup[] | undefined;
 		try {
-			folder = await utils.readFolder(uri);
-			if (this.viewMode === "recursive") {
-				groups = await utils.readRecursiveGroups(uri);
+			if (recursive) {
+				// The recursive view only needs the root name/path from this.contents.
+				groups = await utils.readRecursiveGroups(uri, token);
+				folder = utils.createFolderStub(uri);
+			} else {
+				folder = await utils.readFolder(uri);
 			}
 		} catch (error) {
-			this.showError(error);
+			if (!token.isCancellationRequested) {
+				if (generation === this.contentGeneration) {
+					this.resyncAfterFailedScan(webview, generation);
+				}
+				this.showError(error);
+			}
 			return;
 		}
-		if (this.disposed) { return; }
 
-		// the view mode may have changed while scanning
-		if (this.viewMode === "recursive" && !groups) {
-			try {
-				groups = await utils.readRecursiveGroups(uri);
-			} catch (error) {
-				this.showError(error);
-				return;
-			}
-			if (this.disposed) { return; }
-		}
+		// A newer scan or a view-mode change that crosses the recursive boundary
+		// supersedes this navigation.
+		if (this.disposed || generation !== this.contentGeneration) { return; }
+		if (recursive !== (this.viewMode === "recursive")) { return; }
 
-		this.contentGeneration++;
 		this.rootUri = uri;
-		this.contents = this.sortFolder(folder);
-		if (groups) { this.recursiveGroups = this.customSorter.sortRecursive(groups); }
+		this.contents = recursive ? folder : this.sortFolder(folder);
+		if (groups) {
+			this.recursiveGroups = this.customSorter.sortRecursive(groups);
+		}
+		this.contentsGeneration = generation;
 		this.panel.title = this.title();
-		this.postContent(webview);
+		if (this.postContent(webview)) {
+			// Pending change events may belong to the new subtree; pass them
+			// through so their thumbnails are refreshed instead of discarded.
+			this.startStats(webview, generation, previousMtimes, changedSnapshot);
+		}
 		this.createFileWatcher();
 		reporter.sendTelemetryEvent("gallery.messageListener.navigate", { "direction": direction });
 	}
 
+	private beginScan() {
+		this.scanCancellation?.cancel();
+		this.scanCancellation?.dispose();
+		this.scanCancellation = new vscode.CancellationTokenSource();
+		return this.scanCancellation.token;
+	}
+
+	private clearScheduledRefresh() {
+		if (!this.refreshTimer) { return; }
+		clearTimeout(this.refreshTimer);
+		this.refreshTimer = undefined;
+	}
+
 	private scheduleRefresh() {
 		if (this.disposed) { return; }
+		// Defer watcher rescans while a user navigation is in flight so they
+		// cannot cancel it; drainQueuedRefresh() runs one after it finishes.
+		if (this.navigationPending > 0) {
+			this.refreshQueued = true;
+			return;
+		}
 		if (this.refreshTimer) { clearTimeout(this.refreshTimer); }
 		this.refreshTimer = setTimeout(() => {
 			this.refreshTimer = undefined;
+			if (this.disposed) { return; }
+			if (this.navigationPending > 0) {
+				this.refreshQueued = true;
+				return;
+			}
 			void this.refresh(this.panel.webview);
 		}, 250);
 	}
@@ -464,12 +745,18 @@ class GalleryWebview {
 		this.watcher?.dispose();
 		this.watcherDisposables.forEach(disposable => disposable.dispose());
 		this.watcherDisposables = [];
+		// A pending refresh belongs to the previous root/watcher.
+		this.clearScheduledRefresh();
 
 		const pattern = this.viewMode === "recursive" ? utils.getImageGlob() : '*';
 		this.watcher = vscode.workspace.createFileSystemWatcher(
 			new vscode.RelativePattern(this.rootUri, pattern)
 		);
-		const onChange = (changeType: "create" | "delete" | "change") => {
+		const onChange = (changeType: "create" | "delete" | "change", uri: vscode.Uri) => {
+			if (changeType === "change") {
+				// Force the thumbnail reload even if the previous mtime was never recorded.
+				this.changedUris.add(uri.toString());
+			}
 			reporter.sendTelemetryEvent("gallery.createFileWatcher.change", {
 				"changeType": changeType,
 			}, {
@@ -478,9 +765,9 @@ class GalleryWebview {
 			});
 			this.scheduleRefresh();
 		};
-		this.watcher.onDidCreate(() => onChange("create"), undefined, this.watcherDisposables);
-		this.watcher.onDidDelete(() => onChange("delete"), undefined, this.watcherDisposables);
-		this.watcher.onDidChange(() => onChange("change"), undefined, this.watcherDisposables);
+		this.watcher.onDidCreate(uri => onChange("create", uri), undefined, this.watcherDisposables);
+		this.watcher.onDidDelete(uri => onChange("delete", uri), undefined, this.watcherDisposables);
+		this.watcher.onDidChange(uri => onChange("change", uri), undefined, this.watcherDisposables);
 	}
 
 	private resolveItems(ids: unknown[]): TItem[] {
@@ -496,7 +783,7 @@ class GalleryWebview {
 		}
 
 		// groups in the recursive view are headers, not selectable folder items
-		if (this.viewMode !== "recursive") {
+		if (this.viewMode !== "recursive" && this.contents) {
 			for (const folder of this.contents.subfolders) {
 				if (idSet.has(folder.id)) {
 					items.push({ id: folder.id, kind: "folder", name: folder.name, uri: folder.uri });
@@ -566,7 +853,7 @@ class GalleryWebview {
 	private async moveItems(ids: unknown[], targetFolderId: unknown, webview: vscode.Webview) {
 		const target: TSubfolder | TImageGroup | undefined = this.viewMode === "recursive"
 			? this.recursiveGroups.find(group => group.id === targetFolderId)
-			: this.contents.subfolders.find(folder => folder.id === targetFolderId);
+			: this.contents?.subfolders.find(folder => folder.id === targetFolderId);
 		if (!target) { return; }
 
 		let items = this.resolveItems(ids);
@@ -629,6 +916,28 @@ class GalleryWebview {
 		}
 	}
 
+	/**
+	 * Keep the generation counters aligned after a failed scan so sorting and
+	 * view switches still operate on the listing the webview is showing.
+	 */
+	private resyncAfterFailedScan(webview: vscode.Webview, generation: number) {
+		if (this.disposed || generation !== this.contentGeneration) { return; }
+		if (!this.contents) {
+			this.contents = utils.createFolderStub(this.rootUri);
+		}
+		this.contentsGeneration = generation;
+		this.postContent(webview);
+	}
+
+	/** Tell the webview to clear its loading state (used when a navigation target vanished). */
+	private postError(webview: vscode.Webview) {
+		if (this.disposed) { return; }
+		webview.postMessage({
+			command: "POST.gallery.responseError",
+			generation: this.contentGeneration,
+		});
+	}
+
 	private showError(error: unknown) {
 		const message = error instanceof Error ? error.message : String(error);
 		vscode.window.showErrorMessage(`Friendly File Explorer: ${message}`);
@@ -636,10 +945,12 @@ class GalleryWebview {
 
 	private dispose() {
 		this.disposed = true;
-		if (this.refreshTimer) {
-			clearTimeout(this.refreshTimer);
-			this.refreshTimer = undefined;
-		}
+		this.changedUris.clear();
+		this.knownMtimes.clear();
+		this.clearScheduledRefresh();
+		this.scanCancellation?.cancel();
+		this.scanCancellation?.dispose();
+		this.scanCancellation = undefined;
 		this.watcher?.dispose();
 		this.watcher = undefined;
 		this.watcherDisposables.forEach(disposable => disposable.dispose());

@@ -31,6 +31,37 @@
                 "isMeasurement": true
             }
         },
+        "wzy-777.friendly-explorer/gallery.statsLoaded": {
+            "viewMode": {
+                "classification": "SystemMetaData",
+                "purpose": "FeatureInsight"
+            },
+            "duration": {
+                "classification": "SystemMetaData",
+                "purpose": "FeatureInsight",
+                "isMeasurement": true
+            },
+            "folderCount": {
+                "classification": "SystemMetaData",
+                "purpose": "FeatureInsight",
+                "isMeasurement": true
+            },
+            "imageCount": {
+                "classification": "SystemMetaData",
+                "purpose": "FeatureInsight",
+                "isMeasurement": true
+            },
+            "imageSizeMean": {
+                "classification": "SystemMetaData",
+                "purpose": "FeatureInsight",
+                "isMeasurement": true
+            },
+            "imageSizeStd": {
+                "classification": "SystemMetaData",
+                "purpose": "FeatureInsight",
+                "isMeasurement": true
+            }
+        },
         "wzy-777.friendly-explorer/gallery.messageListener.openImageViewer": {
             "preview": {
                 "classification": "SystemMetaData",

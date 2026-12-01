@@ -9,10 +9,24 @@ export default class CustomSorter {
 
     private initComparator(configName: string = "sorting.byPathOptions") {
         const config = vscode.workspace.getConfiguration(configName);
-        const options = Object.fromEntries(this.sortType.map(key => [key, config.get(key)]));
-        return (a: string, b: string) => {
-            return a.localeCompare(b, undefined, options);
-        };
+        const options: Record<string, unknown> = {};
+        for (const key of this.sortType) {
+            const value = config.get(key);
+            if (value !== null && value !== undefined) { options[key] = value; }
+        }
+        // Intl.Collator is equivalent to localeCompare but builds the ICU
+        // collation once instead of on every comparison.
+        const collator = new Intl.Collator(undefined, options as Intl.CollatorOptions);
+        return (a: string, b: string) => collator.compare(a, b);
+    }
+
+    /**
+     * Entries whose size/time metadata has not loaded yet sort last, so the
+     * order stays stable while stats stream in.
+     */
+    private compareStats(a: { statsLoaded: boolean }, b: { statsLoaded: boolean }) {
+        if (a.statsLoaded === b.statsLoaded) { return 0; }
+        return a.statsLoaded ? -1 : 1;
     }
 
     constructor() {
@@ -77,9 +91,11 @@ export default class CustomSorter {
         const sign = this.ascending ? +1 : -1;
         switch (this.valueName) {
             case "mtime":
-                return (a: TSubfolder, b: TSubfolder) => (sign * (a.mtime - b.mtime)) || byName(a, b);
+                return (a: TSubfolder, b: TSubfolder) =>
+                    this.compareStats(a, b) || (sign * (a.mtime - b.mtime)) || byName(a, b);
             case "ctime":
-                return (a: TSubfolder, b: TSubfolder) => (sign * (a.ctime - b.ctime)) || byName(a, b);
+                return (a: TSubfolder, b: TSubfolder) =>
+                    this.compareStats(a, b) || (sign * (a.ctime - b.ctime)) || byName(a, b);
             case "name":
                 return (a: TSubfolder, b: TSubfolder) => sign * this.comparator(a.name, b.name);
             default: // "ext" and "size" are not meaningful for folders
@@ -89,23 +105,20 @@ export default class CustomSorter {
 
     private getImageComparator(byName: (a: TImage, b: TImage) => number) {
         const sign = this.ascending ? +1 : -1;
-        let primary: (a: TImage, b: TImage) => number;
         switch (this.valueName) {
             case "ext":
-                primary = (a, b) => this.comparator(a.ext, b.ext);
-                break;
+                return (a: TImage, b: TImage) => (sign * this.comparator(a.ext, b.ext)) || byName(a, b);
             case "size":
-                primary = (a, b) => a.size - b.size;
-                break;
+                return (a: TImage, b: TImage) =>
+                    this.compareStats(a, b) || (sign * (a.size - b.size)) || byName(a, b);
             case "ctime":
-                primary = (a, b) => a.ctime - b.ctime;
-                break;
+                return (a: TImage, b: TImage) =>
+                    this.compareStats(a, b) || (sign * (a.ctime - b.ctime)) || byName(a, b);
             case "mtime":
-                primary = (a, b) => a.mtime - b.mtime;
-                break;
+                return (a: TImage, b: TImage) =>
+                    this.compareStats(a, b) || (sign * (a.mtime - b.mtime)) || byName(a, b);
             default: // "name"
-                primary = byName;
+                return (a: TImage, b: TImage) => (sign * byName(a, b)) || byName(a, b);
         }
-        return (a: TImage, b: TImage) => (sign * primary(a, b)) || byName(a, b);
     }
 }
