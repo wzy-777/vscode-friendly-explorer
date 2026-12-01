@@ -2,7 +2,7 @@
 	"name": "friendly-explorer",
 	"displayName": "Friendly File Explorer",
 	"description": "Browse and organize images in Windows Explorer-style grid, list or recursive grouped views, especially for remote development.",
-	"version": "1.4.0",
+	"version": "1.4.1",
 	"publisher": "wzy-777",
 	"repository": {
 		"type": "git",

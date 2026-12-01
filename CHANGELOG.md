@@ -1,6 +1,6 @@
 # Change Log
 
-## [Unreleased]
+## [1.4.1] - 2026-12-01
 ### Performance
 - Opening a large folder no longer blocks the panel on a per-entry `stat` scan: the panel opens immediately, the listing appears after a single `readDirectory`, and size/date metadata is loaded in the background in bounded-concurrency batches.
 - Sorting now only reorders existing elements instead of regenerating and re-sending all item HTML; switching between grid and list no longer rescans the folder; recursive navigation no longer scans the folder twice.
