@@ -5,16 +5,23 @@ declare module 'custom_typings' {
 
     export type TViewMode = "grid" | "list" | "recursive";
 
+    /**
+     * A listed file entry. Despite the historical name this also represents
+     * non-image files; `isImage` decides whether the webview renders a
+     * thumbnail or a file-type icon.
+     */
     export type TImage = {
         id: string, // hash256(uri.toString())
         uri: vscode.Uri,
-        name: string, // file name, e.g. "image.jpg"
+        name: string, // file name, e.g. "image.jpg" or "notes.txt"
         ext: string, // file extension in upper case, e.g. "JPG"
         size: number,
         mtime: number,
         ctime: number,
         /** Whether size/mtime/ctime have been read. The listing is posted without them so the first paint is fast. */
         statsLoaded: boolean,
+        /** Whether this file is a supported image (rendered as a thumbnail) or another file (rendered as an icon). */
+        isImage: boolean,
     };
 
     export type TSubfolder = {
@@ -31,6 +38,7 @@ declare module 'custom_typings' {
         uri: vscode.Uri,
         path: string, // decoded uri.path
         name: string, // display name of the folder itself
+        /** Listed files (images and other file types) directly inside the folder. */
         images: TImage[],
         subfolders: TSubfolder[],
     };
@@ -41,6 +49,7 @@ declare module 'custom_typings' {
         uri: vscode.Uri,
         path: string,
         name: string,
+        /** Listed files (images and other file types) inside this folder subtree group. */
         images: TImage[],
     };
 }

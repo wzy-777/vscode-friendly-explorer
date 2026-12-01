@@ -65,15 +65,31 @@ async function resolveRootFolder(galleryFolder?: vscode.Uri): Promise<{
 
 type TItem = {
 	id: string,
-	kind: "folder" | "image",
+	kind: "folder" | "image" | "file",
 	name: string,
 	uri: vscode.Uri,
 };
+
+function itemKindLabel(kind: TItem["kind"]) {
+	return kind === "folder" ? "Folder" : kind === "image" ? "Image" : "File";
+}
+
+/** Count images and non-image files in a listing (telemetry uses them separately). */
+function countFiles(files: readonly TImage[]) {
+	const imageCount = files.filter(file => file.isImage).length;
+	return { imageCount, fileCount: files.length - imageCount };
+}
+
+type TWatcherChangeType = "create" | "delete" | "change";
 
 /** How many stat requests are in flight at once. Keeps the file-service RPC channel responsive. */
 const STAT_CONCURRENCY = 32;
 /** How many stat results are grouped into one metadata message to the webview. */
 const STAT_BATCH_SIZE = 200;
+/** How many delete/rename requests run in parallel. Removes one RPC round-trip per item. */
+const FILE_OPERATION_CONCURRENCY = 8;
+/** How long watcher events caused by our own delete/rename are ignored (ms). */
+const EXPECTED_WATCHER_EVENT_TTL = 5000;
 
 class GalleryWebview {
 	private readonly customSorter = new CustomSorter();
@@ -99,6 +115,23 @@ class GalleryWebview {
 	private statsGeneration = -1;
 	private contentPosted = false;
 	private htmlProvider: HTMLProvider | undefined;
+	/** Directories the webview may load resources from; grows when navigating outside them. */
+	private resourceRoots: vscode.Uri[] = [];
+	/** Watcher events we caused ourselves (delete/move); they must not trigger a rescan. */
+	private expectedWatcherUris = new Map<string, {
+		expires: number,
+		changeTypes: Set<TWatcherChangeType>,
+	}>();
+	private expectedWatcherFolders: Array<{
+		uri: vscode.Uri,
+		expires: number,
+		changeTypes: Set<TWatcherChangeType>,
+		/** Whether descendant events belong to the same operation (folder delete/move source). */
+		matchDescendants: boolean,
+	}> = [];
+	private lastExpectedWatcherPrune = 0;
+	/** files.exclude + search.exclude patterns used by the recursive scan; watcher events under them are ignored. */
+	private scanExcludePatterns: string[] = [];
 
 	constructor(
 		private readonly context: vscode.ExtensionContext,
@@ -110,15 +143,44 @@ class GalleryWebview {
 	}
 
 	/**
-	 * Up navigation stays inside the workspace folder. This keeps all shown
-	 * resources inside the panel's localResourceRoots; opening a folder outside
-	 * any workspace treats that folder as the root.
+	 * Up navigation is available whenever a parent exists. Navigating outside
+	 * the initial localResourceRoots extends them (see ensureResourceRoot), so
+	 * Up is no longer tied to the workspace folder.
 	 */
 	private canNavigateUp() {
-		if (!utils.getParentUri(this.rootUri)) { return false; }
-		const workspaceFolder = vscode.workspace.getWorkspaceFolder(this.rootUri);
-		if (!workspaceFolder) { return false; }
-		return workspaceFolder.uri.toString() !== this.rootUri.toString();
+		return utils.getParentUri(this.rootUri) !== undefined;
+	}
+
+	/**
+	 * Allow the webview to load resources from `uri` and its descendants.
+	 *
+	 * Use the drive/share/scheme anchor instead of the exact folder: changing
+	 * `webview.options` at runtime makes VS Code rebuild the webview document
+	 * (WebviewElement.contentOptions -> doUpdateContent), so pre-covering the
+	 * whole navigable tree means Up/path navigation normally never reaches the
+	 * assignment below.
+	 */
+	private ensureResourceRoot(uri: vscode.Uri) {
+		const anchor = utils.getResourceAnchor(uri);
+		if (this.resourceRoots.some(root => utils.isEqualOrParentUri(anchor, root))) { return; }
+		// Drop roots the new anchor already covers so the list does not grow.
+		this.resourceRoots = this.resourceRoots.filter(root => !utils.isEqualOrParentUri(root, anchor));
+		this.resourceRoots.push(anchor);
+		if (!this.panel) { return; }
+		this.panel.webview.options = {
+			...this.panel.webview.options,
+			localResourceRoots: [...this.resourceRoots],
+		};
+	}
+
+	/** Add a resource root (using its broadest anchor) to `roots`. */
+	private static addResourceRoot(roots: vscode.Uri[], uri: vscode.Uri) {
+		const anchor = utils.getResourceAnchor(uri);
+		if (roots.some(root => utils.isEqualOrParentUri(anchor, root))) { return; }
+		for (let index = roots.length - 1; index >= 0; index--) {
+			if (utils.isEqualOrParentUri(roots[index], anchor)) { roots.splice(index, 1); }
+		}
+		roots.push(anchor);
 	}
 
 	private sortFolder(folder: TFolder, valueName?: TSortValue, ascending?: boolean): TFolder {
@@ -157,10 +219,12 @@ class GalleryWebview {
 		const startTime = Date.now();
 
 		vscode.commands.executeCommand('setContext', 'ext.viewType', 'fexp.gallery');
-		const localResourceRoots = [this.context.extensionUri, this.rootUri];
+		const localResourceRoots = [this.context.extensionUri];
+		GalleryWebview.addResourceRoot(localResourceRoots, this.rootUri);
 		for (const workspaceFolder of vscode.workspace.workspaceFolders ?? []) {
-			localResourceRoots.push(workspaceFolder.uri);
+			GalleryWebview.addResourceRoot(localResourceRoots, workspaceFolder.uri);
 		}
+		this.resourceRoots = localResourceRoots;
 		this.panel = vscode.window.createWebviewPanel(
 			'fexp.gallery',
 			this.title(),
@@ -200,10 +264,12 @@ class GalleryWebview {
 
 			// Size statistics are reported by gallery.statsLoaded once the
 			// background stat pass finishes; they are unknown here by design.
+			const counts = countFiles(this.contents.images);
 			reporter.sendTelemetryEvent('gallery.createPanel', {}, {
 				"duration": Date.now() - startTime,
 				"folderCount": this.contents.subfolders.length,
-				"imageCount": this.contents.images.length,
+				"imageCount": counts.imageCount,
+				"fileCount": counts.fileCount,
 			});
 		} catch (error) {
 			// Keep the panel usable instead of leaving it stuck on "Loading…".
@@ -316,6 +382,55 @@ class GalleryWebview {
 				break;
 			}
 
+			case "POST.gallery.navigateToPath": {
+				const input = typeof message.path === "string" ? message.path : "";
+				const requestId = typeof message.requestId === "number" ? message.requestId : undefined;
+				this.queueNavigation(webview, async () => {
+					if (this.disposed) { return; }
+					try {
+						// Resolve inside the queue so a relative path follows a
+						// preceding navigation rather than the old root.
+						const target = utils.resolveFolderPath(this.rootUri, input);
+						if (!target) {
+							vscode.window.showErrorMessage(
+								`Friendly File Explorer: Invalid folder path "${input.trim()}"`
+							);
+							this.postError(webview, requestId);
+							return;
+						}
+						let isDirectory = false;
+						try {
+							const stat = await vscode.workspace.fs.stat(target);
+							isDirectory = (stat.type & vscode.FileType.Directory) !== 0;
+						} catch {
+							vscode.window.showErrorMessage(
+								`Friendly File Explorer: Folder not found "${input.trim()}"`
+							);
+							this.postError(webview, requestId);
+							return;
+						}
+						if (!isDirectory) {
+							vscode.window.showErrorMessage(
+								`Friendly File Explorer: Not a folder "${input.trim()}"`
+							);
+							this.postError(webview, requestId);
+							return;
+						}
+						await this.navigateTo(target, webview, "path", requestId);
+					} catch (error) {
+						// Never leave the path box pending if something unexpected
+						// throws before navigateTo can settle the request.
+						this.finishPathRequest(webview, requestId);
+						throw error;
+					}
+				});
+				break;
+			}
+
+			case "POST.gallery.createFolder":
+				await this.createFolder(message.parentFolderId, webview);
+				break;
+
 			case "POST.gallery.refresh":
 				reporter.sendTelemetryEvent(`${telemetryPrefix}.refresh`);
 				// Let an in-flight user navigation finish first instead of
@@ -368,12 +483,13 @@ class GalleryWebview {
 	}
 
 	private sendContentTelemetry(telemetryPrefix: string) {
-		const images = this.getActiveImages();
+		const counts = countFiles(this.getActiveImages());
 		// Size statistics are reported by gallery.statsLoaded once the stat
 		// pass finishes; they are unknown at first-content time.
 		reporter.sendTelemetryEvent(`${telemetryPrefix}.requestContentDOMs`, {}, {
 			"folderCount": this.getActiveFolderCount(),
-			"imageCount": images.length,
+			"imageCount": counts.imageCount,
+			"fileCount": counts.fileCount,
 		});
 	}
 
@@ -381,11 +497,11 @@ class GalleryWebview {
 	 * Post the current listing (names/ids only for the first response). Returns
 	 * false when the data no longer matches the active generation.
 	 */
-	private postContent(webview: vscode.Webview) {
+	private postContent(webview: vscode.Webview, pathRequestId?: number) {
 		if (this.disposed || !this.contents) { return false; }
 		if (this.contentsGeneration !== this.contentGeneration) { return false; }
 		if (this.viewMode === "recursive") {
-			this.postRecursiveContent(webview);
+			this.postRecursiveContent(webview, pathRequestId);
 			this.contentPosted = true;
 			return true;
 		}
@@ -405,6 +521,7 @@ class GalleryWebview {
 				root: {
 					name: this.contents.name,
 					path: this.contents.path,
+					displayPath: utils.getDisplayPath(this.rootUri),
 					canGoUp: this.canNavigateUp(),
 				},
 				viewMode: this.viewMode,
@@ -412,6 +529,7 @@ class GalleryWebview {
 					valueName: this.customSorter.valueName,
 					ascending: this.customSorter.ascending,
 				},
+				pathRequestId,
 				folders,
 				images,
 			}),
@@ -420,7 +538,7 @@ class GalleryWebview {
 		return true;
 	}
 
-	private postRecursiveContent(webview: vscode.Webview) {
+	private postRecursiveContent(webview: vscode.Webview, pathRequestId?: number) {
 		if (!this.contents) { return; }
 		const provider = this.getProvider(webview);
 		const groups = Object.fromEntries(this.recursiveGroups.map(group => {
@@ -441,6 +559,7 @@ class GalleryWebview {
 				root: {
 					name: this.contents.name,
 					path: this.contents.path,
+					displayPath: utils.getDisplayPath(this.rootUri),
 					canGoUp: this.canNavigateUp(),
 				},
 				viewMode: this.viewMode,
@@ -448,6 +567,7 @@ class GalleryWebview {
 					valueName: this.customSorter.valueName,
 					ascending: this.customSorter.ascending,
 				},
+				pathRequestId,
 				folders: {},
 				images: {},
 				groups,
@@ -641,13 +761,15 @@ class GalleryWebview {
 				this.postOrder(webview);
 			}
 
+			const counts = countFiles(images);
 			const imageSizeStat = utils.getImageSizeStat(
-				images.filter(image => image.statsLoaded)
+				images.filter(image => image.statsLoaded && image.isImage)
 			);
 			reporter.sendTelemetryEvent("gallery.statsLoaded", { "viewMode": viewMode }, {
 				"duration": Date.now() - startedAt,
 				"folderCount": folders.length,
-				"imageCount": images.length,
+				"imageCount": counts.imageCount,
+				"fileCount": counts.fileCount,
 				"imageSizeMean": imageSizeStat.mean,
 				"imageSizeStd": imageSizeStat.std,
 			});
@@ -658,7 +780,12 @@ class GalleryWebview {
 		}).catch(error => this.showError(error));
 	}
 
-	private async navigateTo(uri: vscode.Uri, webview: vscode.Webview, direction: "into" | "up") {
+	private async navigateTo(
+		uri: vscode.Uri,
+		webview: vscode.Webview,
+		direction: "into" | "up" | "path",
+		pathRequestId?: number,
+	) {
 		if (this.disposed) { return; }
 		const generation = ++this.contentGeneration;
 		const token = this.beginScan();
@@ -684,14 +811,27 @@ class GalleryWebview {
 				}
 				this.showError(error);
 			}
+			// Settle the path box whether the scan failed or a newer scan
+			// cancelled it; the newer content does not carry this request id.
+			// (No-op for into/up navigation and for superseded path requests.)
+			this.finishPathRequest(webview, pathRequestId);
 			return;
 		}
 
 		// A newer scan or a view-mode change that crosses the recursive boundary
 		// supersedes this navigation.
-		if (this.disposed || generation !== this.contentGeneration) { return; }
-		if (recursive !== (this.viewMode === "recursive")) { return; }
+		if (this.disposed || generation !== this.contentGeneration) {
+			this.finishPathRequest(webview, pathRequestId);
+			return;
+		}
+		if (recursive !== (this.viewMode === "recursive")) {
+			this.finishPathRequest(webview, pathRequestId);
+			return;
+		}
 
+		// The target may be outside the workspace; extend localResourceRoots so
+		// its images can be loaded by the webview.
+		this.ensureResourceRoot(uri);
 		this.rootUri = uri;
 		this.contents = recursive ? folder : this.sortFolder(folder);
 		if (groups) {
@@ -699,10 +839,12 @@ class GalleryWebview {
 		}
 		this.contentsGeneration = generation;
 		this.panel.title = this.title();
-		if (this.postContent(webview)) {
+		if (this.postContent(webview, pathRequestId)) {
 			// Pending change events may belong to the new subtree; pass them
 			// through so their thumbnails are refreshed instead of discarded.
 			this.startStats(webview, generation, previousMtimes, changedSnapshot);
+		} else {
+			this.finishPathRequest(webview, pathRequestId);
 		}
 		this.createFileWatcher();
 		reporter.sendTelemetryEvent("gallery.messageListener.navigate", { "direction": direction });
@@ -741,6 +883,95 @@ class GalleryWebview {
 		}, 250);
 	}
 
+	private pruneExpectedWatcherChanges(now: number) {
+		// Deleting many items registers one entry per item; prune at most once
+		// per second so registration stays O(1) amortized per item.
+		if (now - this.lastExpectedWatcherPrune < 1000) { return; }
+		this.lastExpectedWatcherPrune = now;
+		if (this.expectedWatcherUris.size > 0) {
+			for (const [key, entry] of this.expectedWatcherUris) {
+				if (entry.expires < now) { this.expectedWatcherUris.delete(key); }
+			}
+		}
+		if (this.expectedWatcherFolders.length > 0) {
+			this.expectedWatcherFolders = this.expectedWatcherFolders.filter(entry => entry.expires >= now);
+		}
+	}
+
+	/**
+	 * Remember a watcher event that our own file operation will produce.
+	 * Only that exact change type is ignored: restoring a deleted file or
+	 * editing a moved file within the TTL still triggers a rescan.
+	 *
+	 * `matchDescendants` is for folders whose whole subtree moved/disappeared
+	 * (delete, move source). A moved folder's destination only suppresses the
+	 * folder's own create event, so a new file created inside it by another
+	 * program still refreshes the view.
+	 */
+	private expectWatcherChange(
+		uri: vscode.Uri,
+		isFolder: boolean,
+		changeType: TWatcherChangeType,
+		matchDescendants = isFolder,
+	) {
+		const now = Date.now();
+		this.pruneExpectedWatcherChanges(now);
+		const expires = now + EXPECTED_WATCHER_EVENT_TTL;
+
+		if (isFolder) {
+			const existing = this.expectedWatcherFolders.find(
+				entry => entry.expires >= now && entry.uri.toString() === uri.toString()
+			);
+			if (existing) {
+				existing.changeTypes.add(changeType);
+				existing.expires = expires;
+				existing.matchDescendants = existing.matchDescendants || matchDescendants;
+				return;
+			}
+			this.expectedWatcherFolders.push({
+				uri,
+				expires,
+				changeTypes: new Set([changeType]),
+				matchDescendants,
+			});
+			return;
+		}
+
+		const key = uri.toString();
+		const existing = this.expectedWatcherUris.get(key);
+		if (existing && existing.expires >= now) {
+			existing.changeTypes.add(changeType);
+			existing.expires = expires;
+			return;
+		}
+		this.expectedWatcherUris.set(key, { expires, changeTypes: new Set([changeType]) });
+	}
+
+	/** Whether a watcher event belongs to a recent delete/move (possibly inside a moved folder). */
+	private isExpectedWatcherChange(uri: vscode.Uri, changeType: TWatcherChangeType) {
+		const now = Date.now();
+		this.pruneExpectedWatcherChanges(now);
+		const entry = this.expectedWatcherUris.get(uri.toString());
+		if (entry && entry.expires >= now && entry.changeTypes.has(changeType)) { return true; }
+		return this.expectedWatcherFolders.some(folder =>
+			folder.expires >= now
+			&& folder.changeTypes.has(changeType)
+			&& (folder.uri.toString() === uri.toString()
+				|| (folder.matchDescendants && utils.isEqualOrParentUri(uri, folder.uri)))
+		);
+	}
+
+	/** Whether a watcher event is under a files.exclude / search.exclude path. */
+	private isExcludedWatcherPath(uri: vscode.Uri) {
+		if (this.scanExcludePatterns.length === 0) { return false; }
+		const windows = process.platform === 'win32';
+		const rootPath = windows ? this.rootUri.path.toLowerCase() : this.rootUri.path;
+		const eventPath = windows ? uri.path.toLowerCase() : uri.path;
+		const relative = path.posix.relative(rootPath, eventPath);
+		if (!relative || relative.startsWith('..')) { return false; }
+		return utils.matchesScanExclude(relative, this.scanExcludePatterns);
+	}
+
 	private createFileWatcher() {
 		this.watcher?.dispose();
 		this.watcherDisposables.forEach(disposable => disposable.dispose());
@@ -748,26 +979,46 @@ class GalleryWebview {
 		// A pending refresh belongs to the previous root/watcher.
 		this.clearScheduledRefresh();
 
-		const pattern = this.viewMode === "recursive" ? utils.getImageGlob() : '*';
+		// Recursive view lists every file, so watch everything below the root.
+		const recursive = this.viewMode === "recursive";
+		const pattern = recursive ? '**/*' : '*';
+		this.scanExcludePatterns = recursive ? utils.getScanExcludePatterns() : [];
 		this.watcher = vscode.workspace.createFileSystemWatcher(
 			new vscode.RelativePattern(this.rootUri, pattern)
 		);
 		const onChange = (changeType: "create" | "delete" | "change", uri: vscode.Uri) => {
+			// A change under an excluded folder (e.g. .git/index during a commit)
+			// cannot alter the recursive listing; skip the full rescan.
+			if (this.isExcludedWatcherPath(uri)) { return; }
+			// Our own delete/move already triggers an explicit refresh; a watcher
+			// rescan on top of it would scan and stat everything twice. Match the
+			// change type too, so a restored/re-created file still triggers one.
+			if (this.isExpectedWatcherChange(uri, changeType)) { return; }
 			if (changeType === "change") {
 				// Force the thumbnail reload even if the previous mtime was never recorded.
 				this.changedUris.add(uri.toString());
 			}
+			const counts = countFiles(this.getActiveImages());
 			reporter.sendTelemetryEvent("gallery.createFileWatcher.change", {
 				"changeType": changeType,
 			}, {
 				"folderCount": this.getActiveFolderCount(),
-				"imageCount": this.getActiveImages().length,
+				"imageCount": counts.imageCount,
+				"fileCount": counts.fileCount,
 			});
 			this.scheduleRefresh();
 		};
 		this.watcher.onDidCreate(uri => onChange("create", uri), undefined, this.watcherDisposables);
 		this.watcher.onDidDelete(uri => onChange("delete", uri), undefined, this.watcherDisposables);
 		this.watcher.onDidChange(uri => onChange("change", uri), undefined, this.watcherDisposables);
+	}
+
+	/** Whether any of `ids` is still present in the active listing. */
+	private containsAnyItem(ids: Set<string>) {
+		if (ids.size === 0) { return false; }
+		if (this.getActiveImages().some(file => ids.has(file.id))) { return true; }
+		if (this.contents?.subfolders.some(folder => ids.has(folder.id))) { return true; }
+		return this.recursiveGroups.some(group => ids.has(group.id));
 	}
 
 	private resolveItems(ids: unknown[]): TItem[] {
@@ -778,7 +1029,12 @@ class GalleryWebview {
 		for (const image of this.getActiveImages()) {
 			if (idSet.has(image.id) && !seen.has(image.id)) {
 				seen.add(image.id);
-				items.push({ id: image.id, kind: "image", name: image.name, uri: image.uri });
+				items.push({
+					id: image.id,
+					kind: image.isImage ? "image" : "file",
+					name: image.name,
+					uri: image.uri,
+				});
 			}
 		}
 
@@ -795,7 +1051,8 @@ class GalleryWebview {
 
 	private async deleteItems(ids: unknown[], webview: vscode.Webview) {
 		const items = this.resolveItems(ids);
-		if (items.length === 0) { return; }
+		if (items.length === 0) { this.postError(webview); return; }
+		const itemIds = new Set(items.map(item => item.id));
 
 		// In a remote workspace the extension host sees remote files as `file:`
 		// URIs (VS Code maps them to `vscode-remote:` on the UI side), but that
@@ -808,7 +1065,7 @@ class GalleryWebview {
 		const verb = useTrash ? "Delete" : "Permanently Delete";
 
 		const names = items.slice(0, 10).map(
-			item => `${item.kind === "folder" ? "Folder" : "Image"}: ${item.name}`
+			item => `${itemKindLabel(item.kind)}: ${item.name}`
 		);
 		if (items.length > 10) { names.push(`...and ${items.length - 10} more`); }
 		const detailLines = [
@@ -834,21 +1091,34 @@ class GalleryWebview {
 			"itemCount": items.length,
 			"folderCount": items.filter(item => item.kind === "folder").length,
 			"imageCount": items.filter(item => item.kind === "image").length,
+			"fileCount": items.filter(item => item.kind === "file").length,
 		});
-		if (confirmation !== verb) { return; }
+		if (confirmation !== verb) { this.postError(webview); return; }
 
-		const errors: string[] = [];
-		for (const item of items) {
-			try {
-				await vscode.workspace.fs.delete(item.uri, {
-					recursive: item.kind === "folder",
-					useTrash,
-				});
-			} catch (error) {
-				errors.push(`${item.name}: ${error instanceof Error ? error.message : String(error)}`);
-			}
-		}
+		// Delete in parallel: every awaited request is a full round-trip to the
+		// file service (and to the remote host in SSH workspaces).
+		const results = await utils.mapConcurrent(
+			items,
+			FILE_OPERATION_CONCURRENCY,
+			async (item) => {
+				this.expectWatcherChange(item.uri, item.kind === "folder", "delete");
+				try {
+					await vscode.workspace.fs.delete(item.uri, {
+						recursive: item.kind === "folder",
+						useTrash,
+					});
+					return undefined;
+				} catch (error) {
+					return `${item.name}: ${error instanceof Error ? error.message : String(error)}`;
+				}
+			},
+		);
+		const errors = results.filter((message): message is string => typeof message === "string");
 		await this.refresh(webview);
+		// If the post-operation rescan failed, the old listing (with the
+		// deleted rows) is re-posted and our watcher events were suppressed;
+		// schedule one retry instead of staying stale forever.
+		if (this.containsAnyItem(itemIds)) { this.scheduleRefresh(); }
 		if (errors.length > 0) {
 			vscode.window.showErrorMessage(
 				`Friendly File Explorer: Failed to delete ${errors.length} item(s): ${errors.join("; ")}`
@@ -860,66 +1130,188 @@ class GalleryWebview {
 		const target: TSubfolder | TImageGroup | undefined = this.viewMode === "recursive"
 			? this.recursiveGroups.find(group => group.id === targetFolderId)
 			: this.contents?.subfolders.find(folder => folder.id === targetFolderId);
-		if (!target) { return; }
+		if (!target) { this.postError(webview); return; }
 
 		let items = this.resolveItems(ids);
-		if (items.length === 0) { return; }
+		if (items.length === 0) { this.postError(webview); return; }
 		if (items.some(item => item.id === target.id)) {
 			vscode.window.showErrorMessage("Friendly File Explorer: A folder cannot be moved into itself.");
+			this.postError(webview);
 			return;
 		}
 
 		// in the recursive view a group header is a drop target; ignore images
 		// that already live in that folder
 		items = items.filter(item => path.posix.dirname(item.uri.path) !== target.uri.path);
-		if (items.length === 0) { return; }
+		if (items.length === 0) { this.postError(webview); return; }
+		const itemIds = new Set(items.map(item => item.id));
 
-		const conflicts: string[] = [];
 		const destinations = new Set<string>();
+		const duplicateNames = new Set<string>();
 		for (const item of items) {
-			const destination = vscode.Uri.joinPath(target.uri, item.name);
-			const destinationKey = destination.toString();
-			if (destinations.has(destinationKey)) {
-				conflicts.push(item.name);
-				continue;
-			}
-			destinations.add(destinationKey);
-			try {
-				await vscode.workspace.fs.stat(destination);
-				conflicts.push(item.name);
-			} catch {
-				// destination is free
-			}
+			const destinationKey = vscode.Uri.joinPath(target.uri, item.name).toString();
+			if (destinations.has(destinationKey)) { duplicateNames.add(item.name); }
+			else { destinations.add(destinationKey); }
 		}
+		const conflictChecks = await utils.mapConcurrent(
+			items,
+			FILE_OPERATION_CONCURRENCY,
+			async (item) => {
+				if (duplicateNames.has(item.name)) { return item.name; }
+				const destination = vscode.Uri.joinPath(target.uri, item.name);
+				try {
+					await vscode.workspace.fs.stat(destination);
+					return item.name; // destination already exists
+				} catch {
+					return undefined; // destination is free
+				}
+			},
+		);
+		const conflicts = [...new Set(
+			conflictChecks.filter((name): name is string => typeof name === "string")
+		)];
 		if (conflicts.length > 0) {
 			vscode.window.showErrorMessage(
 				`Friendly File Explorer: Cannot move because these names already exist in "${target.name}": ${conflicts.join(", ")}`
 			);
+			this.postError(webview);
 			return;
 		}
 
-		const errors: string[] = [];
-		for (const item of items) {
-			const destination = vscode.Uri.joinPath(target.uri, item.name);
-			try {
-				await vscode.workspace.fs.rename(item.uri, destination, { overwrite: false });
-			} catch (error) {
-				errors.push(`${item.name}: ${error instanceof Error ? error.message : String(error)}`);
-			}
-		}
+		const results = await utils.mapConcurrent(
+			items,
+			FILE_OPERATION_CONCURRENCY,
+			async (item) => {
+				const destination = vscode.Uri.joinPath(target.uri, item.name);
+				this.expectWatcherChange(item.uri, item.kind === "folder", "delete");
+				// Only the destination folder's own create is ours; external
+				// creates below it should still trigger a refresh.
+				this.expectWatcherChange(destination, item.kind === "folder", "create", false);
+				try {
+					await vscode.workspace.fs.rename(item.uri, destination, { overwrite: false });
+					return undefined;
+				} catch (error) {
+					return `${item.name}: ${error instanceof Error ? error.message : String(error)}`;
+				}
+			},
+		);
+		const errors = results.filter((message): message is string => typeof message === "string");
 
 		reporter.sendTelemetryEvent("gallery.messageListener.moveItems", {}, {
 			"itemCount": items.length,
 			"folderCount": items.filter(item => item.kind === "folder").length,
 			"imageCount": items.filter(item => item.kind === "image").length,
+			"fileCount": items.filter(item => item.kind === "file").length,
 			"errorCount": errors.length,
 		});
 		await this.refresh(webview);
+		// Retry once if the operation's rescan failed (our watcher events were
+		// suppressed, so nothing else would rescan).
+		if (this.containsAnyItem(itemIds)) { this.scheduleRefresh(); }
 		if (errors.length > 0) {
 			vscode.window.showErrorMessage(
 				`Friendly File Explorer: Failed to move ${errors.length} item(s): ${errors.join("; ")}`
 			);
 		}
+	}
+
+	/** Create a folder in the current root or inside the right-clicked folder. */
+	private async createFolder(parentFolderId: unknown, webview: vscode.Webview) {
+		let parentUri = this.rootUri;
+		if (typeof parentFolderId === "string") {
+			// The webview's DOM may still show the previous view while a
+			// grid<->recursive scan is running, so search both tables instead of
+			// trusting the already-switched this.viewMode.
+			const folder = this.recursiveGroups.find(group => group.id === parentFolderId)
+				?? this.contents?.subfolders.find(subfolder => subfolder.id === parentFolderId);
+			if (!folder) {
+				vscode.window.showErrorMessage(
+					"Friendly File Explorer: The target folder is no longer available. Please refresh and try again."
+				);
+				this.postError(webview);
+				return;
+			}
+			parentUri = folder.uri;
+		}
+
+		let suggestedName = await this.findAvailableFolderName(parentUri, "New Folder");
+		const parentIsRoot = parentUri.toString() === this.rootUri.toString();
+		const parentName = utils.getUriName(parentUri);
+		const windowsRules = utils.isWindowsFileUri(parentUri);
+		const prompt = parentIsRoot ? "New folder name" : `New folder name in "${parentName}"`;
+		while (true) {
+			const value = await vscode.window.showInputBox({
+				prompt,
+				value: suggestedName,
+				valueSelection: [0, suggestedName.length],
+				validateInput: (input) => utils.validateFolderName(input, windowsRules),
+			});
+			if (value === undefined) {
+				reporter.sendTelemetryEvent("gallery.messageListener.createFolder", {
+					"confirmed": "false",
+				});
+				this.postError(webview);
+				return;
+			}
+
+			const name = value.trim();
+			const target = vscode.Uri.joinPath(parentUri, name);
+			try {
+				await vscode.workspace.fs.stat(target);
+			} catch {
+				// destination is free; create it
+				try {
+					// Suppress the watcher's create event for our own new folder;
+					// the explicit refresh below already covers it.
+					this.expectWatcherChange(target, true, "create", false);
+					await vscode.workspace.fs.createDirectory(target);
+					reporter.sendTelemetryEvent("gallery.messageListener.createFolder", {
+						"confirmed": "true",
+						"created": "true",
+					});
+					await this.refresh(webview);
+					if (this.viewMode === "recursive") {
+						vscode.window.showInformationMessage(parentIsRoot
+							? `Friendly File Explorer: Created folder "${name}". Empty folders are not shown in recursive view; switch to Grid or List to see it.`
+							: `Friendly File Explorer: Created folder "${name}" in "${parentName}". Empty folders are not shown in recursive view; open that folder in Grid or List to see it.`
+						);
+					} else if (!parentIsRoot) {
+						// The new folder is inside the right-clicked sub-folder, so
+						// the current listing does not change; acknowledge it.
+						vscode.window.showInformationMessage(
+							`Friendly File Explorer: Created folder "${name}" in "${parentName}".`
+						);
+					}
+				} catch (error) {
+					reporter.sendTelemetryEvent("gallery.messageListener.createFolder", {
+						"confirmed": "true",
+						"created": "false",
+					});
+					this.showError(error);
+					this.postError(webview);
+				}
+				return;
+			}
+
+			// Name is taken: tell the user and ask again with the same name.
+			suggestedName = name;
+			await vscode.window.showErrorMessage(
+				`Friendly File Explorer: "${name}" already exists in this folder.`
+			);
+		}
+	}
+
+	/** Suggest "New Folder", "New Folder 2", ... until a free name is found. */
+	private async findAvailableFolderName(parentUri: vscode.Uri, base: string) {
+		for (let index = 0; index < 100; index++) {
+			const name = index === 0 ? base : `${base} ${index + 1}`;
+			try {
+				await vscode.workspace.fs.stat(vscode.Uri.joinPath(parentUri, name));
+			} catch {
+				return name;
+			}
+		}
+		return base;
 	}
 
 	/**
@@ -935,12 +1327,23 @@ class GalleryWebview {
 		this.postContent(webview);
 	}
 
-	/** Tell the webview to clear its loading state (used when a navigation target vanished). */
-	private postError(webview: vscode.Webview) {
+	/** Settle a pending go-to-path request when its navigation is superseded/failed. */
+	private finishPathRequest(webview: vscode.Webview, pathRequestId?: number) {
+		if (pathRequestId === undefined) { return; }
+		this.postError(webview, pathRequestId);
+	}
+
+	/**
+	 * Tell the webview to clear its loading state (used when a navigation target
+	 * vanished or an operation stopped without new content). `pathRequestId`
+	 * lets the path box settle only the request it actually sent.
+	 */
+	private postError(webview: vscode.Webview, pathRequestId?: number) {
 		if (this.disposed) { return; }
 		webview.postMessage({
 			command: "POST.gallery.responseError",
 			generation: this.contentGeneration,
+			pathRequestId,
 		});
 	}
 
@@ -953,6 +1356,8 @@ class GalleryWebview {
 		this.disposed = true;
 		this.changedUris.clear();
 		this.knownMtimes.clear();
+		this.expectedWatcherUris.clear();
+		this.expectedWatcherFolders = [];
 		this.clearScheduledRefresh();
 		this.scanCancellation?.cancel();
 		this.scanCancellation?.dispose();

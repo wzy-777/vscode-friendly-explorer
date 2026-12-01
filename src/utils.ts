@@ -36,10 +36,100 @@ export function getImageExtensions() {
 	return imageExtensions;
 }
 
-export function getImageGlob() {
-	const imageExtensions = getImageExtensions();
-	const upperCase = imageExtensions.map(ext => ext.toUpperCase());
-	return `**/*.{${[...imageExtensions, ...upperCase].join(',')}}`;
+/**
+ * Normalize the workspace's files.exclude + search.exclude settings into simple
+ * glob patterns. `workspace.findFiles` with no exclude only applies
+ * files.exclude (and never .gitignore), so the recursive scan would otherwise
+ * walk node_modules and build output. Brace/comma patterns are skipped because
+ * they cannot be merged into the single exclude glob safely.
+ */
+export function getScanExcludePatterns(): string[] {
+	const filesExclude = vscode.workspace.getConfiguration('files')
+		.get<Record<string, boolean>>('exclude', {});
+	const searchExclude = vscode.workspace.getConfiguration('search')
+		.get<Record<string, boolean>>('exclude', {});
+	const patterns = new Set<string>();
+
+	for (const [pattern, enabled] of [...Object.entries(filesExclude), ...Object.entries(searchExclude)]) {
+		if (!enabled) { continue; }
+		const normalizedPattern = pattern.replace(/\/+$/, '');
+		if (!normalizedPattern || /[{},]/.test(normalizedPattern)) { continue; }
+		// A pattern without a slash matches at any depth. Excluding a folder
+		// (`**/.git`, `**/node_modules`) prunes its contents in findFiles.
+		patterns.add(normalizedPattern.includes('/') ? normalizedPattern : `**/${normalizedPattern}`);
+	}
+	return [...patterns];
+}
+
+/** Merge scan exclude patterns into the single glob `findFiles` accepts. */
+export function buildScanExclude(patterns: readonly string[]) {
+	if (patterns.length === 0) { return undefined; }
+	const expanded = new Set<string>();
+	for (const pattern of patterns) {
+		expanded.add(pattern);
+		// Also exclude the folder's contents explicitly; findFiles applies the
+		// exclude to both files and folders, and patterns like `**/.git` are
+		// primarily folder excludes.
+		if (!pattern.endsWith('/**') && !pattern.endsWith('/*')) {
+			expanded.add(`${pattern}/**`);
+		}
+	}
+	const list = [...expanded];
+	return list.length === 1 ? list[0] : `{${list.join(',')}}`;
+}
+
+const globRegExpCache = new Map<string, RegExp>();
+
+function globToRegExp(pattern: string, caseInsensitive: boolean) {
+	const key = `${caseInsensitive ? 'i' : 's'}:${pattern}`;
+	const cached = globRegExpCache.get(key);
+	if (cached) { return cached; }
+
+	let source = '';
+	for (let index = 0; index < pattern.length; index++) {
+		const char = pattern[index];
+		if (char === '*') {
+			if (pattern[index + 1] === '*') {
+				if (pattern[index + 2] === '/') {
+					source += '(?:.*/)?';
+					index += 2;
+				} else {
+					source += '.*';
+					index += 1;
+				}
+			} else {
+				source += '[^/]*';
+			}
+		} else if (char === '?') {
+			source += '[^/]';
+		} else {
+			source += char.replace(/[.+^${}()|[\]\\]/g, '\\$&');
+		}
+	}
+
+	const regex = new RegExp(`^${source}$`, caseInsensitive ? 'i' : '');
+	globRegExpCache.set(key, regex);
+	return regex;
+}
+
+/** Whether a root-relative path (or one of its parent folders) is excluded. */
+export function matchesScanExclude(relativePath: string, patterns: readonly string[]) {
+	if (patterns.length === 0) { return false; }
+	const normalized = relativePath.replace(/\\/g, '/').replace(/^\/+/, '');
+	const candidates: string[] = [];
+	let current = normalized;
+	while (current) {
+		candidates.push(current);
+		const slash = current.lastIndexOf('/');
+		if (slash < 0) { break; }
+		current = current.slice(0, slash);
+	}
+
+	const caseInsensitive = hostIsWindows();
+	return patterns.some(pattern => {
+		const regex = globToRegExp(pattern, caseInsensitive);
+		return candidates.some(candidate => regex.test(candidate));
+	});
 }
 
 export function hash256(str: string, truncate = 16) {
@@ -53,6 +143,200 @@ export function escapeHtml(value: unknown) {
 		.replace(/>/g, '&gt;')
 		.replace(/"/g, '&quot;')
 		.replace(/'/g, '&#39;');
+}
+
+/** A human readable absolute path for display, e.g. `C:\Users\me` or `/home/me`. */
+export function getDisplayPath(uri: vscode.Uri) {
+	if (uri.scheme === 'file' && uri.authority) {
+		const rest = uri.path.replace(/\//g, '\\').replace(/\\+$/, '');
+		return `\\\\${uri.authority}${rest}`;
+	}
+	if (uri.scheme === 'file') {
+		const drive = /^\/([a-zA-Z]):(.*)$/.exec(uri.path);
+		if (drive) {
+			const driveLetter = drive[1].toUpperCase();
+			const rest = drive[2].replace(/\//g, '\\').replace(/\\+$/, '');
+			return `${driveLetter}:${rest || '\\'}`;
+		}
+	}
+	return uri.path || '/';
+}
+
+function hostIsWindows() {
+	return typeof process !== 'undefined' && process.platform === 'win32';
+}
+
+/** Whether `uri` lives on the host's Windows file system (and needs Windows name rules). */
+export function isWindowsFileUri(uri: vscode.Uri) {
+	return uri.scheme === 'file' && hostIsWindows();
+}
+
+/**
+ * The broadest resource root that lets the webview load `uri` (and anything the
+ * gallery can navigate to below it) without changing `localResourceRoots`
+ * later. Changing webview options at runtime makes VS Code reload the whole
+ * webview document, so pre-including the drive/share root keeps Up navigation
+ * and path jumps inside it reload-free.
+ *
+ * On Windows `file:///` is the current-drive root (`\`), which VS Code does NOT
+ * treat as a parent of drive-lettered paths (`c:\…`). Non-file schemes (virtual
+ * workspaces) are left exact for the same reason: older VS Code versions check
+ * localResourceRoots by fsPath prefix. Exact roots are always safe.
+ */
+export function getResourceAnchor(uri: vscode.Uri) {
+	if (uri.scheme === 'file') {
+		if (uri.authority) {
+			// UNC share root: file://server/share
+			const share = uri.path.split('/').filter(Boolean)[0];
+			return uri.with({ path: share ? `/${share}` : '/', query: '', fragment: '' });
+		}
+		const drive = /^\/([a-zA-Z]):/.exec(uri.path);
+		if (drive) {
+			// Windows drive letters are case-insensitive; normalize so anchors
+			// from typed (uppercase) paths match restored workspace roots.
+			return uri.with({ path: `/${drive[1].toLowerCase()}:/`, query: '', fragment: '' });
+		}
+		// Drive-less file path on Windows: keep it exact; `/` is not a valid
+		// parent for drive paths there.
+		return hostIsWindows() ? uri : uri.with({ path: '/', query: '', fragment: '' });
+	}
+	return uri;
+}
+
+/** Whether `uri` is `parent` itself or lives inside that folder. */
+export function isEqualOrParentUri(uri: vscode.Uri, parent: vscode.Uri) {
+	if (uri.scheme !== parent.scheme) { return false; }
+	const sameAuthority = uri.scheme === 'file' && hostIsWindows()
+		? uri.authority.toLowerCase() === parent.authority.toLowerCase()
+		: uri.authority === parent.authority;
+	if (!sameAuthority) { return false; }
+
+	// VS Code's own webview containment converts file URIs to native fs paths,
+	// where `file:///` is `\` on Windows and does not contain `c:\…`. Match that
+	// behavior (case-insensitively) so we never prune a needed root.
+	if (uri.scheme === 'file' && hostIsWindows()) {
+		const normalize = (resource: vscode.Uri) =>
+			resource.fsPath.replace(/\//g, '\\').replace(/\\+$/, '').toLowerCase();
+		const parentFsPath = normalize(parent);
+		if (!parentFsPath) { return false; }
+		const uriFsPath = normalize(uri);
+		return uriFsPath === parentFsPath || uriFsPath.startsWith(parentFsPath + '\\');
+	}
+
+	const parentPath = parent.path.replace(/[\\/]+$/, '');
+	if (!parentPath) { return true; }
+	const uriPath = uri.path.replace(/[\\/]+$/, '');
+	return uriPath === parentPath || uriPath.startsWith(parentPath + '/');
+}
+
+function normalizePosixPath(input: string) {
+	const normalized = path.posix.normalize(input);
+	// Keep a trailing slash on drive roots ("/c:") so Uri.path stays `file:///c:/`.
+	return /^\/[a-zA-Z]:$/.test(normalized) ? normalized + '/' : normalized;
+}
+
+/**
+ * Turn user input from the toolbar path box into a folder URI.
+ * Accepts absolute OS paths (`C:\photos`, `/home/me/photos`, `\\server\share`),
+ * explicit URIs (`file:///…`) and paths relative to `rootUri`.
+ */
+export function resolveFolderPath(rootUri: vscode.Uri, input: string): vscode.Uri | undefined {
+	let value = input.trim();
+	if (value.length >= 2) {
+		const first = value.charAt(0);
+		const last = value.charAt(value.length - 1);
+		if ((first === '"' && last === '"') || (first === '\'' && last === '\'')) {
+			value = value.slice(1, -1).trim();
+		}
+	}
+	if (!value) { return undefined; }
+
+	// An explicit URI such as file:///c:/photos.
+	if (/^[a-zA-Z][a-zA-Z0-9+.-]+:\/\//.test(value)) {
+		try {
+			// Lenient parsing accepts pasted URIs with unencoded spaces.
+			return vscode.Uri.parse(value, false);
+		} catch {
+			return undefined;
+		}
+	}
+
+	const windows = hostIsWindows();
+	const looksLikeWindowsPath = /^[a-zA-Z]:(?:[\\/]|$)/.test(value)
+		|| /^\\\\/.test(value)
+		// `//server/share` is a UNC path on Windows only; on POSIX it is a
+		// normal (double-slash) path.
+		|| (windows && rootUri.scheme === 'file' && /^\/\/[^/]/.test(value));
+	if (looksLikeWindowsPath) {
+		if (rootUri.scheme !== 'file' || !windows) { return undefined; }
+		// A server without a share (`\\server`, `//server`) is not a browseable
+		// folder; Uri.file would silently turn it into <current-drive>:\server.
+		if (/^(?:\\\\|\/\/)[^\\/]+[\\/]*$/.test(value)) { return undefined; }
+		// A bare "C:" is drive-relative; make it the drive root.
+		const candidate = /^[a-zA-Z]:$/.test(value) ? `${value}\\` : value;
+		// win32.normalize also converts forward-slash UNC input ("//server/share").
+		return vscode.Uri.file(path.win32.normalize(candidate));
+	}
+
+	const absoluteInput = normalizePosixPath(value.replace(/\\/g, '/'));
+	let resolvedPath = absoluteInput.startsWith('/')
+		? absoluteInput
+		: normalizePosixPath(path.posix.join(rootUri.path, absoluteInput));
+
+	// On Windows a leading-slash path is relative to the current drive:
+	// `/Users` means `C:\Users` and `..` at `C:\` collapses to `/` = `C:\`.
+	if (windows && rootUri.scheme === 'file' && !rootUri.authority
+		&& !/^\/[a-zA-Z]:/.test(resolvedPath)) {
+		const drive = /^\/([a-zA-Z]):/.exec(rootUri.path);
+		if (drive) { resolvedPath = `/${drive[1]}:${resolvedPath}`; }
+	}
+	return rootUri.with({ path: resolvedPath, query: '', fragment: '' });
+}
+
+/**
+ * Validate a user-entered folder name; returns an error message or undefined.
+ * Windows-only rules apply when the target is a Windows file URI (not merely
+ * because the extension host runs on Windows).
+ */
+export function validateFolderName(value: string, windowsRules = hostIsWindows()) {
+	const name = value.trim();
+	if (!name) { return "Name must not be empty"; }
+	if (name === "." || name === "..") { return "Invalid name"; }
+	if (/[\\/]/.test(name)) { return "Name must not contain path separators"; }
+	if (/[\u0000-\u001f]/.test(name)) { return "Name must not contain control characters"; }
+
+	if (windowsRules) {
+		if (/[<>:"|?*]/.test(name)) { return 'Name must not contain < > : " | ? *'; }
+		if (/[. ]$/.test(name)) { return "Name must not end with a space or dot"; }
+		if (/^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\..*)?$/i.test(name)) {
+			return "That name is reserved on Windows";
+		}
+	}
+	return undefined;
+}
+
+/**
+ * Run `fn` for every item with at most `limit` calls in flight.
+ * Results keep the input order; `fn` is responsible for catching its errors.
+ */
+export async function mapConcurrent<T, R>(
+	items: readonly T[],
+	limit: number,
+	fn: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+	if (items.length === 0) { return []; }
+	const results = new Array<R>(items.length);
+	let nextIndex = 0;
+	const worker = async () => {
+		while (true) {
+			const index = nextIndex++;
+			if (index >= items.length) { return; }
+			results[index] = await fn(items[index], index);
+		}
+	};
+	const workers = Math.max(1, Math.min(Math.floor(limit) || 1, items.length));
+	await Promise.all(Array.from({ length: workers }, () => worker()));
+	return results;
 }
 
 /** A human readable name for a folder URI, e.g. "photos" or "c:". */
@@ -155,17 +439,18 @@ export async function statAll(
 }
 
 /**
- * Read the direct children (subfolders and supported images) of a folder.
+ * Read the direct children (subfolders and all files) of a folder.
  *
  * This only issues a single `readDirectory` call. size/mtime/ctime are left
  * empty (`statsLoaded: false`) so callers can paint immediately; hydrate them
- * in the background with `statAll()`.
+ * in the background with `statAll()`. Each file entry's `isImage` decides
+ * whether the webview renders a thumbnail or a file-type icon.
  */
 export async function readFolder(folderUri: vscode.Uri): Promise<TFolder> {
 	const entries = await vscode.workspace.fs.readDirectory(folderUri);
 	const imageExtensions = new Set(getImageExtensions().map(ext => ext.toLowerCase()));
 
-	const images: TImage[] = [];
+	const files: TImage[] = [];
 	const subfolders: TSubfolder[] = [];
 	for (const [name, type] of entries) {
 		const childUri = vscode.Uri.joinPath(folderUri, name);
@@ -185,9 +470,7 @@ export async function readFolder(folderUri: vscode.Uri): Promise<TFolder> {
 		if (!(type & vscode.FileType.File)) { continue; }
 
 		const ext = getExtension(name);
-		if (!imageExtensions.has(ext.toLowerCase())) { continue; }
-
-		images.push({
+		files.push({
 			id: hash256(childUri.toString()),
 			uri: childUri,
 			name,
@@ -196,6 +479,7 @@ export async function readFolder(folderUri: vscode.Uri): Promise<TFolder> {
 			mtime: 0,
 			ctime: 0,
 			statsLoaded: false,
+			isImage: imageExtensions.has(ext.toLowerCase()),
 		});
 	}
 
@@ -203,32 +487,37 @@ export async function readFolder(folderUri: vscode.Uri): Promise<TFolder> {
 		uri: folderUri,
 		path: folderUri.path,
 		name: getUriName(folderUri),
-		images,
+		images: files,
 		subfolders,
 	};
 }
 
 /**
- * Recursively collect supported images under `rootUri`, grouped by their
- * containing folder. Groups are returned in path order (images are sorted by
- * the sorter later). Like `readFolder()` this does not stat the images; the
- * caller hydrates size/mtime/ctime with `statAll()`.
+ * Recursively collect all files under `rootUri`, grouped by their containing
+ * folder. Groups are returned in path order (files are sorted by the sorter
+ * later). Like `readFolder()` this does not stat the files; the caller
+ * hydrates size/mtime/ctime with `statAll()`.
  */
 export async function readRecursiveGroups(
 	rootUri: vscode.Uri,
 	token?: vscode.CancellationToken,
 ): Promise<TImageGroup[]> {
-	const imageUris = await vscode.workspace.findFiles(
-		new vscode.RelativePattern(rootUri, getImageGlob()),
-		undefined,
+	// `findFiles` only returns files (not folders). Pass files.exclude +
+	// search.exclude explicitly: with no exclude it would only apply
+	// files.exclude (and never search.exclude/.gitignore), walking node_modules.
+	const excludePatterns = getScanExcludePatterns();
+	const fileUris = await vscode.workspace.findFiles(
+		new vscode.RelativePattern(rootUri, '**/*'),
+		buildScanExclude(excludePatterns),
 		undefined,
 		token,
 	);
+	const imageExtensions = new Set(getImageExtensions().map(ext => ext.toLowerCase()));
 	const groups = new Map<string, TImageGroup>();
 
-	for (const imageUri of imageUris) {
-		const folderUri = imageUri.with({
-			path: path.posix.dirname(imageUri.path),
+	for (const fileUri of fileUris) {
+		const folderUri = fileUri.with({
+			path: path.posix.dirname(fileUri.path),
 			query: '',
 			fragment: '',
 		});
@@ -245,16 +534,18 @@ export async function readRecursiveGroups(
 			groups.set(folderId, group);
 		}
 
-		const name = path.posix.basename(imageUri.path);
+		const name = path.posix.basename(fileUri.path);
+		const ext = getExtension(name);
 		group.images.push({
-			id: hash256(imageUri.toString()),
-			uri: imageUri,
+			id: hash256(fileUri.toString()),
+			uri: fileUri,
 			name,
-			ext: getExtension(name),
+			ext,
 			size: 0,
 			mtime: 0,
 			ctime: 0,
 			statsLoaded: false,
+			isImage: imageExtensions.has(ext.toLowerCase()),
 		});
 	}
 

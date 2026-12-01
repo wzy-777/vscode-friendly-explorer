@@ -1,6 +1,6 @@
 # AGENTS.md
 
-本仓库是 VS Code 扩展 **Friendly File Explorer**（`wzy-777.friendly-explorer`）：Windows 资源管理器式的单文件夹图片浏览/整理 + 递归分组视图 + 图片查看器，重点面向远程/云开发。TypeScript + Webpack，最低 VS Code `1.65.0`。
+本仓库是 VS Code 扩展 **Friendly File Explorer**（`wzy-777.friendly-explorer`）：Windows 资源管理器式的单文件夹文件浏览/整理（图片显示缩略图，其他文件显示类型图标）+ 递归分组视图 + 图片查看器，重点面向远程/云开发。TypeScript + Webpack，最低 VS Code `1.65.0`。
 
 ## 常用命令
 

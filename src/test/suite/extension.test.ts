@@ -53,4 +53,125 @@ suite('wzy-777.friendly-explorer: Extension Test Suite', () => {
 			'&lt;img src=&quot;x&quot; onerror=&#39;alert(1)&#39;&gt;',
 		);
 	});
+
+	test('utils.getDisplayPath()', () => {
+		assert.strictEqual(
+			utils.getDisplayPath(vscode.Uri.parse('file:///c:/Users/user/photos')),
+			'C:\\Users\\user\\photos',
+		);
+		assert.strictEqual(utils.getDisplayPath(vscode.Uri.parse('file:///c:/')), 'C:\\');
+		assert.strictEqual(
+			utils.getDisplayPath(vscode.Uri.parse('file:///home/user/photos')),
+			'/home/user/photos',
+		);
+		assert.strictEqual(
+			utils.getDisplayPath(vscode.Uri.parse('file://server/share/folder')),
+			'\\\\server\\share\\folder',
+		);
+	});
+
+	test('utils.getResourceAnchor()', () => {
+		assert.strictEqual(
+			utils.getResourceAnchor(vscode.Uri.parse('file:///c:/Users/user/photos')).path,
+			'/c:/',
+		);
+		assert.strictEqual(
+			utils.getResourceAnchor(vscode.Uri.parse('file:///home/user/photos')).path,
+			process.platform === 'win32' ? '/home/user/photos' : '/',
+		);
+		assert.strictEqual(
+			utils.getResourceAnchor(vscode.Uri.parse('file://server/share/folder')).toString(),
+			'file://server/share',
+		);
+		// Non-file schemes stay exact: a scheme-root anchor is not portable
+		// across VS Code versions that check localResourceRoots by fsPath.
+		assert.strictEqual(
+			utils.getResourceAnchor(vscode.Uri.parse('vscode-vfs://github/owner/repo')).path,
+			'/owner/repo',
+		);
+	});
+
+	test('utils.isEqualOrParentUri()', () => {
+		const root = vscode.Uri.parse('file:///home/user');
+		assert.isTrue(utils.isEqualOrParentUri(root, root));
+		assert.isTrue(utils.isEqualOrParentUri(vscode.Uri.parse('file:///home/user/photos'), root));
+		assert.isFalse(utils.isEqualOrParentUri(vscode.Uri.parse('file:///home/user2'), root));
+		assert.isFalse(utils.isEqualOrParentUri(
+			vscode.Uri.parse('file:///home/user'),
+			vscode.Uri.parse('file:///home/user/photos'),
+		));
+
+		if (process.platform === 'win32') {
+			const driveRoot = vscode.Uri.parse('file:///c:/');
+			assert.isTrue(utils.isEqualOrParentUri(vscode.Uri.parse('file:///c:/Users'), driveRoot));
+			assert.isTrue(utils.isEqualOrParentUri(vscode.Uri.parse('file:///C:/Users'), driveRoot));
+			// `file:///` is the current drive root on Windows, not a parent of
+			// drive-lettered paths.
+			assert.isFalse(utils.isEqualOrParentUri(
+				vscode.Uri.parse('file:///c:/Users'),
+				vscode.Uri.parse('file:///'),
+			));
+			assert.isTrue(utils.isEqualOrParentUri(
+				vscode.Uri.parse('file://SERVER/Share/x'),
+				vscode.Uri.parse('file://server/share'),
+			));
+		}
+	});
+
+	test('utils.resolveFolderPath()', () => {
+		const root = vscode.Uri.parse('file:///home/user/work');
+		assert.strictEqual(utils.resolveFolderPath(root, ' /home/user/photos ')?.path, '/home/user/photos');
+		assert.strictEqual(utils.resolveFolderPath(root, 'photos')?.path, '/home/user/work/photos');
+		assert.strictEqual(utils.resolveFolderPath(root, '../photos')?.path, '/home/user/photos');
+		assert.strictEqual(
+			utils.resolveFolderPath(root, '"/home/user/photos"')?.path,
+			'/home/user/photos',
+		);
+		assert.strictEqual(
+			utils.resolveFolderPath(root, 'file:///srv/images')?.toString(),
+			'file:///srv/images',
+		);
+		assert.isUndefined(utils.resolveFolderPath(root, '   '));
+
+		if (process.platform === 'win32') {
+			const unc = utils.resolveFolderPath(root, '//fileserver/media');
+			assert.strictEqual(unc?.authority, 'fileserver');
+			assert.strictEqual(unc?.path.replace(/\/$/, ''), '/media');
+
+			const driveRoot = vscode.Uri.parse('file:///c:/');
+			assert.strictEqual(utils.resolveFolderPath(driveRoot, '..')?.path, '/c:/');
+			assert.strictEqual(utils.resolveFolderPath(driveRoot, '/Windows')?.path, '/c:/Windows');
+			assert.isUndefined(utils.resolveFolderPath(driveRoot, '\\\\fileserver'));
+			assert.isUndefined(utils.resolveFolderPath(driveRoot, '//fileserver'));
+		}
+	});
+
+	test('utils.validateFolderName()', () => {
+		assert.isUndefined(utils.validateFolderName('New Folder'));
+		assert.isUndefined(utils.validateFolderName('图片素材'));
+		assert.isString(utils.validateFolderName('   '));
+		assert.isString(utils.validateFolderName('a/b'));
+		assert.isString(utils.validateFolderName('..'));
+		// Non-Windows file systems accept these even on a Windows host.
+		assert.isUndefined(utils.validateFolderName('notes: 2024', false));
+		assert.isUndefined(utils.validateFolderName('a*b', false));
+		if (process.platform === 'win32') {
+			assert.isString(utils.validateFolderName('a*b'));
+			assert.isString(utils.validateFolderName('trailing.'));
+		}
+	});
+
+	test('utils.mapConcurrent() preserves order and bounds concurrency', async () => {
+		let active = 0;
+		let peak = 0;
+		const results = await utils.mapConcurrent([1, 2, 3, 4, 5, 6], 2, async (value) => {
+			active++;
+			peak = Math.max(peak, active);
+			await new Promise(resolve => setTimeout(resolve, 5));
+			active--;
+			return value * 2;
+		});
+		assert.deepEqual(results, [2, 4, 6, 8, 10, 12]);
+		assert.isAtMost(peak, 2);
+	});
 });

@@ -1,5 +1,28 @@
 # Change Log
 
+## [1.5.0] - 2026-12-01
+### Added
+- The gallery now lists every file, not only images. Supported images keep their thumbnails; other files show a file-type icon (code, PDF, archive, media, text, binary, or generic). Double-clicking a non-image opens it in its normal editor. Recursive view includes non-image files too (`findFiles('**/*')`), honoring both `files.exclude` and `search.exclude` (so `node_modules` / build output are not flooded into the tree) and ignoring watcher events under those excluded paths.
+- Right-click the content area (or a folder / recursive group header) to open a context menu with **New Folder**. The folder is created in the current folder or inside the clicked one; the name is validated and a free default ("New Folder", "New Folder 2", …) is suggested. Empty folders are hidden in recursive view, so a hint is shown to switch to Grid/List.
+- The toolbar path box now shows the full path of the current folder instead of only its name.
+- Click the path box to edit it and press `Enter` to jump to the typed folder (absolute paths, `file://` URIs, `//server/share` UNC paths, paths relative to the current folder, and quoted Windows "Copy as path" values are accepted). On Windows a leading `/` is relative to the current drive (`/Users` → `C:\Users`), and a server without a share (`\\server`) is rejected. `Esc` cancels editing. Jumps outside the workspace are supported: the webview's resource roots are anchored to the drive / UNC share root (non-file schemes stay exact for old VS Code versions) so normal navigation does not reload the panel.
+- Up navigation can now continue above the workspace folder, up to the file-system root.
+
+### Performance
+- Deleting or moving several items now runs the file operations in parallel (bounded concurrency) instead of one after another, removing one file-service round-trip per item.
+- Watcher events caused by the extension's own delete/move no longer trigger a second full rescan and metadata pass. Suppression is limited to the matching change type, so restoring a deleted file or editing a moved file still refreshes the view.
+- Delete and move operations show the loading indicator immediately, including while the confirmation dialog is open; background metadata batches no longer hide it.
+
+### Fixed
+- Grid and recursive cards no longer squeeze and vertically clip file names when a portrait image is tall; names wrap to two lines, and hovering a card shows the complete file name in the metadata tooltip (long unbroken names now wrap instead of being clipped).
+- Typing non-ASCII folder paths with a CJK IME no longer commits the partially composed text when `Enter` selects an IME candidate.
+- If the automatic rescan after a delete/move fails (e.g. a remote connection blip), the gallery now schedules one retry instead of leaving the deleted entries on screen until a manual refresh.
+- Windows path-box input no longer collapses to a drive-less root when typing `..` at a drive root or a leading `/` path; navigation stays on the current drive and the webview resource roots are preserved.
+- New Folder now resolves the right-clicked folder even if it was clicked while a grid/recursive switch was still scanning, reports when the folder disappeared instead of silently doing nothing, validates names against the target file system, and no longer triggers a redundant second rescan.
+- Recursive view excludes `files.exclude` / `search.exclude` paths from the scan and ignores watcher events under them (e.g. `.git/index`, `node_modules`, build output), so git/build activity no longer causes whole-tree rescans.
+- The path box has a visible keyboard focus indicator.
+- Replaced the refresh icon with a clean Codicon refresh glyph.
+
 ## [1.4.1] - 2026-12-01
 ### Performance
 - Opening a large folder no longer blocks the panel on a per-entry `stat` scan: the panel opens immediately, the listing appears after a single `readDirectory`, and size/date metadata is loaded in the background in bounded-concurrency batches.

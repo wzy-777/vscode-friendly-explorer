@@ -37,6 +37,56 @@ function formatDate(ms: number) {
 	return DATE_FORMATTER.format(new Date(ms));
 }
 
+/** Map a file extension (lower case) to one of the bundled file-type icons. */
+const FILE_ICON_EXTENSIONS: Record<string, string> = {};
+function registerFileIcon(icon: string, extensions: string[]) {
+	for (const extension of extensions) { FILE_ICON_EXTENSIONS[extension] = icon; }
+}
+registerFileIcon("filePdf", ["pdf"]);
+registerFileIcon("fileZip", [
+	"zip", "rar", "7z", "tar", "gz", "tgz", "bz2", "xz", "zst", "lz", "lzma", "iso", "dmg",
+]);
+registerFileIcon("fileCode", [
+	"js", "jsx", "mjs", "cjs", "ts", "tsx", "json", "jsonc", "vue", "svelte",
+	"py", "pyi", "rb", "go", "rs", "java", "kt", "kts", "c", "h", "cc", "cpp", "cxx",
+	"hpp", "cs", "php", "swift", "m", "mm", "scala", "lua", "pl", "pm", "r", "jl",
+	"sh", "bash", "zsh", "fish", "ps1", "bat", "cmd", "sql",
+	"html", "htm", "css", "scss", "sass", "less", "yml", "yaml", "toml", "ini", "cfg",
+	"conf", "xml", "gradle", "lock", "gitignore", "gitattributes", "editorconfig",
+]);
+registerFileIcon("fileMedia", [
+	"mp3", "wav", "flac", "ogg", "oga", "m4a", "aac", "opus", "wma", "aiff", "aif",
+	"mp4", "mkv", "avi", "mov", "webm", "wmv", "flv", "m4v", "mpg", "mpeg", "3gp",
+]);
+registerFileIcon("fileBinary", [
+	"exe", "dll", "so", "dylib", "bin", "o", "obj", "a", "lib", "class",
+	"jar", "war", "pyc", "pyo", "wasm", "dat", "db", "sqlite", "sqlite3",
+	"ttf", "otf", "woff", "woff2", "eot",
+]);
+registerFileIcon("fileText", [
+	"txt", "text", "log", "md", "markdown", "rst", "tex", "csv", "tsv", "rtf",
+	"doc", "docx", "odt", "xls", "xlsx", "ods", "ppt", "pptx", "odp",
+]);
+const FILE_ICON_NAMES: Record<string, string> = {
+	"dockerfile": "fileCode",
+	"makefile": "fileCode",
+	"gitignore": "fileCode",
+	"gitattributes": "fileCode",
+	"gitmodules": "fileCode",
+	"editorconfig": "fileCode",
+	"env": "fileCode",
+	"license": "fileText",
+	"readme": "fileText",
+	"changelog": "fileText",
+};
+
+function fileIconKey(name: string, ext: string) {
+	const base = name.toLowerCase().replace(/^\./, "");
+	if (base === "cmakelists.txt") { return "fileCode"; }
+	if (FILE_ICON_NAMES[base]) { return FILE_ICON_NAMES[base]; }
+	return FILE_ICON_EXTENSIONS[ext.toLowerCase()] ?? "file";
+}
+
 export default class HTMLProvider {
 	placeholderUri: vscode.Uri;
 	icons: Record<string, vscode.Uri>;
@@ -63,6 +113,13 @@ export default class HTMLProvider {
 			"collapseAll": asWebviewUri("assets", "collapse-all.svg"),
 			"chevronRight": asWebviewUri("assets", "chevron-right.svg"),
 			"chevronDown": asWebviewUri("assets", "chevron-down.svg"),
+			"file": asWebviewUri("assets", "file.svg"),
+			"fileCode": asWebviewUri("assets", "file-code.svg"),
+			"filePdf": asWebviewUri("assets", "file-pdf.svg"),
+			"fileZip": asWebviewUri("assets", "file-zip.svg"),
+			"fileMedia": asWebviewUri("assets", "file-media.svg"),
+			"fileBinary": asWebviewUri("assets", "file-binary.svg"),
+			"fileText": asWebviewUri("assets", "file-text.svg"),
 		};
 		this.jsFileUri = asWebviewUri("src", "gallery", "script.js");
 		this.cssFileUri = asWebviewUri("src", "gallery", "style.css");
@@ -119,7 +176,13 @@ export default class HTMLProvider {
 			<button class="toolbar-button codicon collapse-all" title="Collapse all folders" hidden>
 				<img src="${icon("collapseAll")}" alt="Collapse all folders" />
 			</button>
-			<div class="current-path"></div>
+			<div
+				class="current-path"
+				tabindex="0"
+				role="textbox"
+				aria-label="Current folder path"
+				title="Current folder path — click to edit"
+			></div>
 			<div class="toolbar-spacer"></div>
 			<span class="loading-status" hidden><span class="loading-spinner"></span>Loading…</span>
 			<div class="selection-info"></div>
@@ -133,7 +196,7 @@ export default class HTMLProvider {
 				<button class="toolbar-button codicon view-list" title="List view (current folder)">
 					<img src="${icon("list")}" alt="List view" />
 				</button>
-				<button class="toolbar-button codicon view-recursive" title="Recursive view (all folders, expandable)">
+				<button class="toolbar-button codicon view-recursive" title="Recursive view (all files, expandable)">
 					<img src="${icon("tree")}" alt="Recursive view" />
 				</button>
 			</div>
@@ -175,7 +238,12 @@ export default class HTMLProvider {
 		`.trim();
 	}
 
-	private itemAttributes(kind: "folder" | "image", id: string, name: string, className: string) {
+	private itemAttributes(
+		kind: "folder" | "image" | "file",
+		id: string,
+		name: string,
+		className: string,
+	) {
 		return [
 			`class="${className}"`,
 			`data-id="${utils.escapeHtml(id)}"`,
@@ -184,6 +252,10 @@ export default class HTMLProvider {
 			`draggable="true"`,
 			kind === "folder" ? `title="${utils.escapeHtml(name)}"` : "",
 		].filter(Boolean).join(" ");
+	}
+
+	private fileIconUri(file: TImage) {
+		return this.icons[fileIconKey(file.name, file.ext)].toString();
 	}
 
 	folderItemHTML(folder: TSubfolder, viewMode: TViewMode) {
@@ -233,7 +305,7 @@ export default class HTMLProvider {
 				alt=""
 			/>
 			<span class="folder-bar-title">${utils.escapeHtml(label)}</span>
-			<span class="folder-bar-count">${count} image${count === 1 ? "" : "s"}</span>
+			<span class="folder-bar-count">${count} file${count === 1 ? "" : "s"}</span>
 		</button>
 		`.trim();
 	}
@@ -245,48 +317,63 @@ export default class HTMLProvider {
 		return `${base}${separator}t=${image.mtime}`;
 	}
 
-	imageItemHTML(image: TImage, viewMode: TViewMode) {
-		const name = utils.escapeHtml(image.name);
-		const src = utils.escapeHtml(this.imageUrl(image));
+	imageItemHTML(file: TImage, viewMode: TViewMode) {
+		const name = utils.escapeHtml(file.name);
+		const kind = file.isImage ? "image" : "file";
+		const src = file.isImage ? utils.escapeHtml(this.imageUrl(file)) : "";
 		const placeholder = utils.escapeHtml(this.placeholderUri.toString());
+		const fileIcon = file.isImage ? "" : utils.escapeHtml(this.fileIconUri(file));
 		const metadata = utils.escapeHtml(JSON.stringify({
-			ext: image.ext,
-			size: image.size,
-			mtime: image.mtime,
-			ctime: image.ctime,
+			ext: file.ext,
+			size: file.size,
+			mtime: file.mtime,
+			ctime: file.ctime,
 		}));
-		const sizeText = image.statsLoaded ? formatSize(image.size) : "—";
-		const mtimeText = image.statsLoaded ? formatDate(image.mtime) : "—";
-		const ctimeText = image.statsLoaded ? formatDate(image.ctime) : "—";
+		const sizeText = file.statsLoaded ? formatSize(file.size) : "—";
+		const mtimeText = file.statsLoaded ? formatDate(file.mtime) : "—";
+		const ctimeText = file.statsLoaded ? formatDate(file.ctime) : "—";
 		if (viewMode === "list") {
-			const attributes = this.itemAttributes("image", image.id, image.name, "gallery-item image-item list-row");
+			const attributes = this.itemAttributes(
+				kind,
+				file.id,
+				file.name,
+				`gallery-item ${file.isImage ? "image-item" : "file-item"} list-row`,
+			);
+			const thumbnail = file.isImage
+				? `<img class="list-thumb unloaded" src="${placeholder}" data-src="${src}" decoding="async" alt="" draggable="false" />`
+				: `<img class="list-file-icon" src="${fileIcon}" alt="" draggable="false" />`;
 			return `
 			<div ${attributes}>
-				<span class="list-col col-thumb">
-					<img class="list-thumb unloaded" src="${placeholder}" data-src="${src}" decoding="async" alt="" draggable="false" />
-				</span>
+				<span class="list-col col-thumb">${thumbnail}</span>
 				<span class="list-col col-name">${name}</span>
 				<span class="list-col col-size">${utils.escapeHtml(sizeText)}</span>
-				<span class="list-col col-type">${utils.escapeHtml(image.ext)}</span>
+				<span class="list-col col-type">${utils.escapeHtml(file.ext)}</span>
 				<span class="list-col col-mtime">${utils.escapeHtml(mtimeText)}</span>
 				<span class="list-col col-ctime">${utils.escapeHtml(ctimeText)}</span>
 			</div>
 			`.trim();
 		}
 
-		const attributes = this.itemAttributes("image", image.id, image.name, "gallery-item image-item image-container tooltip");
+		const attributes = this.itemAttributes(
+			kind,
+			file.id,
+			file.name,
+			`gallery-item ${file.isImage ? "image-item" : "file-item file-card"} image-container tooltip`,
+		);
+		const preview = file.isImage
+			? `<img
+					class="image unloaded"
+					src="${placeholder}"
+					data-src="${src}"
+					decoding="async"
+					alt="${name}"
+					draggable="false"
+				/>`
+			: `<img class="file-icon" src="${fileIcon}" alt="" draggable="false" />`;
 		return `
-		<div ${attributes}>
+		<div ${attributes} data-meta='${metadata}'>
 			<span class="tooltip-text"></span>
-			<img
-				class="image unloaded"
-				src="${placeholder}"
-				data-src="${src}"
-				data-meta='${metadata}'
-				decoding="async"
-				alt="${name}"
-				draggable="false"
-			/>
+			${preview}
 			<div class="filename">${name}</div>
 		</div>
 		`.trim();

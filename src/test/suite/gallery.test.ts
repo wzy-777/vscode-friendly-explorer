@@ -14,6 +14,7 @@ function image(name: string, overrides: Partial<TImage> = {}): TImage {
 		mtime: 1000,
 		ctime: 1000,
 		statsLoaded: true,
+		isImage: true,
 		...overrides,
 	};
 }

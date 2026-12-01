@@ -7,9 +7,10 @@
 
 ## 两个功能入口
 1. **Gallery**（`src/gallery/gallery.ts`）：命令 `fexp.openGallery` → `WebviewPanel`（viewType `fexp.gallery`，`enableScripts` + `retainContextWhenHidden`）。类似 Windows 资源管理器，一次浏览**一个文件夹**：
-   - 用 `utils.readFolder()`（只做一次 `workspace.fs.readDirectory`）读取当前文件夹的直接子文件夹与受支持的图片，不递归。`size`/`mtime`/`ctime` 通过 `statsLoaded: false` 延后：面板先显示列表，随后 `utils.statAll()` 以有界并发在后台补齐，并按批推送给 webview（`POST.gallery.responseMetadata`）。所有消息携带 `generation`，新扫描会取消旧扫描。
-   - 双击子文件夹进入；工具栏 Up 按钮（或 Backspace / Alt+Up，macOS 为 Cmd+Up）返回父文件夹，到 workspace 文件夹根为止（`canNavigateUp()`；这样所有图片都落在 webview 的 `localResourceRoots` 内）。
-   - 三种视图：**grid / list**（当前文件夹的直接内容）与 **recursive**（当前根目录下全部图片，用 `utils.readRecursiveGroups()` 按文件夹分组、可展开/折叠）。列表视图的列头可排序（name / size / ext / mtime / ctime，升降序）；递归视图用同一个排序控件对每组内图片排序。排序时扩展端只发送 `responseOrder`（ID 顺序），webview 复用已有 DOM 节点重排；grid <-> list 切换不重扫。
+   - 用 `utils.readFolder()`（只做一次 `workspace.fs.readDirectory`）读取当前文件夹的直接子文件夹与**所有文件**，不递归。每个文件条目的 `isImage` 由 `package.json` 的图片扩展名决定：图片渲染缩略图，其他文件渲染文件类型图标（`HTMLProvider` 的扩展名→`assets/file*.svg` 映射），双击用 `vscode.open` 打开（图片进 Viewer，其他文件进默认编辑器）。`size`/`mtime`/`ctime` 通过 `statsLoaded: false` 延后：面板先显示列表，随后 `utils.statAll()` 以有界并发在后台补齐，并按批推送给 webview（`POST.gallery.responseMetadata`）。所有消息携带 `generation`，新扫描会取消旧扫描。
+   - 双击子文件夹进入；工具栏 Up 按钮（或 Backspace / Alt+Up，macOS 为 Cmd+Up）返回父文件夹，直到文件系统根（`canNavigateUp()`）。工具栏路径框显示当前文件夹的完整路径（`utils.getDisplayPath()`，本地 Windows 为 `C:\…`，远程/POSIX 为 `/…`）；点击后可直接编辑，按 Enter 跳转到输入的文件夹（绝对路径、`file://` URI、相对当前文件夹的路径以及带引号的 Windows 路径均可）。`localResourceRoots` 用 `utils.getResourceAnchor()` 扩到驱动器根（`file:///c:/`）或 UNC 共享根（`file://server/share`）；非 `file` scheme 保持精确目录（旧版 VS Code 按 fsPath 校验，scheme 根可能不包含远端 Windows 的驱动器路径）。Windows 上 `file:///` 不是驱动器路径的父级，`utils.isEqualOrParentUri()` 按 fsPath 比较并忽略大小写；路径框里以 `/` 开头的输入按当前驱动器解析，裸 `\\server` 视为无效。因此工作区之外的 Up/路径跳转通常不会改动 webview options；只有跨驱动器/authority 时 `ensureResourceRoot()` 才更新 `webview.options.localResourceRoots`，而 VS Code 此时会重建 webview 文档，所以这一步应尽量避免。
+   - 三种视图：**grid / list**（当前文件夹的直接内容）与 **recursive**（当前根目录下全部文件，用 `utils.readRecursiveGroups()` 按文件夹分组、可展开/折叠；遵循 `files.exclude`，空文件夹不显示）。列表视图的列头可排序（name / size / ext / mtime / ctime，升降序）；递归视图用同一个排序控件对每组内文件排序。排序时扩展端只发送 `responseOrder`（ID 顺序），webview 复用已有 DOM 节点重排；grid <-> list 切换不重扫。
+   - 在内容区右键可打开自定义上下文菜单，用 **New Folder** 在当前文件夹或右键的文件夹/分组里创建文件夹（`utils.validateFolderName()` 校验、自动避开重名）。
    - 多选（Ctrl/Cmd+Click、Shift+Click、框选、Ctrl/Cmd+A）后可以删除；在 grid/list 中拖到子文件夹、在 recursive 中拖到文件夹标题即可移动。
    - 文件操作全部通过 `vscode.workspace.fs`（删除 / `rename` 移动），因而兼容远程文件系统。
 2. **Viewer**（`src/viewer/viewer.ts`）：`CustomReadonlyEditorProvider`，viewType `fexp.viewer`，接管 `package.json` selector 匹配的图片扩展名。
@@ -21,13 +22,13 @@
 - 这些都是运行时文件，未打进 bundle。发布由 `.vscodeignore` 控制：排除 `src/**/*.ts`，保留 js/css 与 `assets/`、`docs/logo-128.png`、`dist/`。
 
 ## 数据模型与 ID
-- `src/custom_typings.ts` 用 `declare module 'custom_typings'` 定义 `TImage` / `TSubfolder` / `TFolder`（`TFolder` 表示当前文件夹的即时内容）/ `TImageGroup`（递归视图中的一个文件夹分组）；以 `from 'custom_typings'` 引用。`TImage` / `TSubfolder` 带 `statsLoaded`，区分“已列出”和“已读到 size/mtime/ctime”。
+- `src/custom_typings.ts` 用 `declare module 'custom_typings'` 定义 `TImage` / `TSubfolder` / `TFolder`（`TFolder` 表示当前文件夹的即时内容）/ `TImageGroup`（递归视图中的一个文件夹分组）；以 `from 'custom_typings'` 引用。`TImage` / `TSubfolder` 带 `statsLoaded`，区分“已列出”和“已读到 size/mtime/ctime”；`TImage` 现在代表任意文件条目，用 `isImage` 区分缩略图/文件图标。
 - ID 由 `utils.hash256()` 生成：`'H' + sha256(uri.toString())` 截断 16 位；folder 与 image 都用完整 URI，避免不同 scheme/authority 下相同路径冲突。
 - webview 与扩展之间用 **ID** 指定条目（打开、导航、删除、移动），扩展端再解析回 `vscode.Uri`，因此远程路径不会退化为本地路径。
-- `utils.readFolder()` 是直接内容扫描的唯一构造点，`utils.readRecursiveGroups()` 用 `workspace.findFiles` + `getImageGlob()` 构造递归分组；两者都不逐个 `stat`。`utils.statAll()` 负责有界并发的后台统计，`stat` 失败的条目保持 `statsLoaded: false`（列表显示 “—”，按时间/大小排序时排在末尾）。
+- `utils.readFolder()` 是直接内容扫描的唯一构造点，`utils.readRecursiveGroups()` 用 `workspace.findFiles('**/*', buildScanExclude(...))` 构造递归分组（显式合并 `files.exclude` + `search.exclude`，因为 `findFiles` 默认只应用 `files.exclude`）；两者都不逐个 `stat`。`utils.statAll()` 负责有界并发的后台统计，`stat` 失败的条目保持 `statsLoaded: false`（列表显示 “—”，按时间/大小排序时排在末尾）。
 
 ## 支持格式
-- 唯一来源是 `package.json` 的 `customEditors[0].selector[0].filenamePattern`；`utils.getImageExtensions()` 正则解析，`utils.readFolder()` 用它过滤文件（大小写不敏感），`utils.getImageGlob()` 由它生成递归视图与 watcher 的 glob。别再维护第二份扩展名列表。
+- 唯一来源是 `package.json` 的 `customEditors[0].selector[0].filenamePattern`；`utils.getImageExtensions()` 正则解析，`readFolder()` / `readRecursiveGroups()` 用它决定条目的 `isImage`（进而决定缩略图还是文件图标，大小写不敏感）。所有文件都会被列出；别再维护第二份图片扩展名列表。
 
 ## 遥测
 - `src/telemetry.ts` 包装 `@vscode/extension-telemetry`。仅当全局 `telemetry.telemetryLevel` 为 `all` / 未设置，且扩展级 `telemetry.fexp.isTelemetryEnabled` 未关闭时上报。

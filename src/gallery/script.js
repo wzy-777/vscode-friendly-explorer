@@ -4,7 +4,7 @@ let gFolders = {}; // { folderId: { element } }
 let gImages = {}; // { imageId: { element } }
 let gGroups = {}; // recursive view: { groupId: { section, bar, grid } }
 let gCollapsedGroups = new Set();
-let gRoot = { name: "", path: "", canGoUp: false };
+let gRoot = { name: "", path: "", displayPath: "", canGoUp: false };
 let gSort = { valueName: "name", ascending: true };
 let gViewMode = "grid";
 let gLastViewMode = "grid";
@@ -14,6 +14,14 @@ let gAnchorId = null;
 let gDragIds = new Set();
 let gMarquee = null;
 let gSuppressClickUntil = 0;
+let gPathEditing = false;
+let gPathPending = false;
+let gPathPendingId = 0;
+let gPathRequestId = 0;
+let gPathOriginal = "";
+let gScanLoading = false;
+let gOperationBusy = false;
+let gContextMenuElement = null;
 
 const isMac = /Mac|iPhone|iPad|iPod/.test(navigator.platform || navigator.userAgent);
 
@@ -44,6 +52,67 @@ function formatGallerySize(size) {
 	}
 	const digits = value >= 100 ? 0 : value >= 10 ? 1 : 2;
 	return `${value.toFixed(digits)} ${units[unitIndex]}`;
+}
+
+/* ------------------------------ context menu ------------------------------ */
+
+function hideContextMenu() {
+	if (!gContextMenuElement) { return; }
+	const element = gContextMenuElement;
+	gContextMenuElement = null;
+	element.remove();
+}
+
+function showContextMenu(x, y, items) {
+	hideContextMenu();
+	const menu = document.createElement("div");
+	menu.className = "context-menu";
+	menu.setAttribute("role", "menu");
+
+	for (const item of items) {
+		const button = document.createElement("button");
+		button.type = "button";
+		button.className = "context-menu-item";
+		button.setAttribute("role", "menuitem");
+		button.textContent = item.label;
+		button.addEventListener("click", () => {
+			hideContextMenu();
+			item.action();
+		});
+		menu.appendChild(button);
+	}
+
+	menu.addEventListener("keydown", event => {
+		const buttons = [...menu.querySelectorAll(".context-menu-item")];
+		const index = buttons.indexOf(document.activeElement);
+		if (event.key === "Escape") {
+			event.preventDefault();
+			event.stopPropagation();
+			hideContextMenu();
+			return;
+		}
+		if (event.key === "ArrowDown") {
+			event.preventDefault();
+			buttons[(index + 1) % buttons.length].focus();
+		} else if (event.key === "ArrowUp") {
+			event.preventDefault();
+			buttons[(index - 1 + buttons.length) % buttons.length].focus();
+		}
+	});
+	menu.addEventListener("focusout", event => {
+		// Ignore the focusout of a menu that has already been replaced/removed.
+		if (gContextMenuElement !== menu) { return; }
+		if (!menu.contains(event.relatedTarget)) { hideContextMenu(); }
+	});
+	menu.addEventListener("contextmenu", event => event.preventDefault());
+
+	document.body.appendChild(menu);
+	const rect = menu.getBoundingClientRect();
+	menu.style.left = `${Math.max(4, Math.min(x, window.innerWidth - rect.width - 4))}px`;
+	menu.style.top = `${Math.max(4, Math.min(y, window.innerHeight - rect.height - 4))}px`;
+	gContextMenuElement = menu;
+	const first = menu.querySelector(".context-menu-item");
+	if (first) { first.focus(); }
 }
 
 const imageObserver = new IntersectionObserver(
@@ -139,9 +208,26 @@ class DOMManager {
 		});
 	}
 
-	static setLoading(loading) {
+	static renderLoading() {
 		const status = document.querySelector(".toolbar .loading-status");
-		if (status) { status.hidden = !loading; }
+		if (!status) { return; }
+		status.hidden = !(gScanLoading || gOperationBusy || gPathPending);
+	}
+
+	static setLoading(loading) {
+		gScanLoading = loading;
+		DOMManager.renderLoading();
+	}
+
+	/** Keep the spinner visible across background stat/content messages. */
+	static beginOperation() {
+		gOperationBusy = true;
+		DOMManager.renderLoading();
+	}
+
+	static endOperation() {
+		gOperationBusy = false;
+		DOMManager.renderLoading();
 	}
 
 	static handleError(message) {
@@ -149,12 +235,21 @@ class DOMManager {
 		if (typeof message.generation === "number" && message.generation < gGeneration) {
 			return;
 		}
+		if (DOMManager.clearPathPending(message.pathRequestId)) {
+			DOMManager.setPathDisplay();
+		}
+		DOMManager.endOperation();
 		DOMManager.setLoading(false);
 	}
 
 	static updateGlobalDoms(message) {
 		const content = JSON.parse(message.content);
 		if (typeof content.generation === "number") { gGeneration = content.generation; }
+		hideContextMenu();
+		// Only the matching path response ends a go-to-path request; an
+		// unrelated re-render must not rewrite the box or hide the spinner.
+		DOMManager.clearPathPending(content.pathRequestId);
+		DOMManager.endOperation();
 		DOMManager.setLoading(false);
 
 		const rootChanged = gRoot.path !== content.root.path;
@@ -177,14 +272,14 @@ class DOMManager {
 			elements = DOMManager.syncRecursive(content, modeChanged);
 			contentElement.classList.remove("grid-view", "list-view");
 			contentElement.classList.add("recursive-view");
-			emptyText = "No images found in this folder tree.";
+			emptyText = "No files found in this folder tree.";
 		} else {
 			if (modeChanged) { gGroups = {}; }
 			elements = DOMManager.syncFlat(content, modeChanged);
 			contentElement.classList.toggle("grid-view", gViewMode === "grid");
 			contentElement.classList.toggle("list-view", gViewMode === "list");
 			contentElement.classList.remove("recursive-view");
-			emptyText = "No images or subfolders found in this folder.";
+			emptyText = "No files or subfolders found in this folder.";
 		}
 
 		if (elements.length === 0) {
@@ -330,7 +425,7 @@ class DOMManager {
 			const countElement = plan.bar.querySelector(".folder-bar-count");
 			if (countElement) {
 				const count = plan.imageIds.length;
-				countElement.textContent = `${count} image${count === 1 ? "" : "s"}`;
+				countElement.textContent = `${count} file${count === 1 ? "" : "s"}`;
 			}
 
 			const imageElements = plan.imageIds.map(id => nextImages[id].element);
@@ -371,6 +466,9 @@ class DOMManager {
 			const entry = gImages[id];
 			if (!entry) { continue; }
 			const meta = images[id];
+			// The card carries data-meta (the tooltip reads it) for images and
+			// non-image files alike; only image cards have a lazy <img>.
+			DOMManager.mergeCardMeta(entry.element, meta);
 			const image = entry.element.querySelector("img[data-src]");
 			if (image) { DOMManager.applyImageMeta(image, meta); }
 			if (gViewMode === "list") {
@@ -393,18 +491,20 @@ class DOMManager {
 		if (message.done) { DOMManager.setLoading(false); }
 	}
 
-	static applyImageMeta(image, meta) {
+	static mergeCardMeta(element, meta) {
 		let data;
 		try {
-			data = JSON.parse(image.dataset.meta || "{}");
+			data = JSON.parse(element.dataset.meta || "{}");
 		} catch {
 			data = {};
 		}
 		data.size = meta.size;
 		data.mtime = meta.mtime;
 		data.ctime = meta.ctime;
-		image.dataset.meta = JSON.stringify(data);
+		element.dataset.meta = JSON.stringify(data);
+	}
 
+	static applyImageMeta(image, meta) {
 		if (meta.changed) {
 			DOMManager.reloadImage(image);
 			return;
@@ -527,10 +627,91 @@ class DOMManager {
 		if (gAnchorId && !validIds.has(gAnchorId)) { gAnchorId = null; }
 	}
 
+	/* ------------------------------ path bar ------------------------------ */
+
+	static pathElement() {
+		return document.querySelector(".toolbar .current-path");
+	}
+
+	static pathDisplayText() {
+		return gRoot.displayPath || gRoot.path || gRoot.name || "";
+	}
+
+	/** End the pending go-to-path request only when its own response arrives. */
+	static clearPathPending(requestId) {
+		if (!gPathPending || typeof requestId !== "number" || requestId !== gPathPendingId) {
+			return false;
+		}
+		gPathPending = false;
+		gPathPendingId = 0;
+		DOMManager.renderLoading();
+		return true;
+	}
+
+	static setPathDisplay() {
+		const element = DOMManager.pathElement();
+		if (!element) { return; }
+		const text = DOMManager.pathDisplayText();
+		element.title = text
+			? `${text}\nClick to edit the folder path`
+			: "Click to edit the folder path";
+		if (gPathEditing || gPathPending) { return; }
+		if (element.textContent !== text) { element.textContent = text; }
+	}
+
+	static startPathEdit() {
+		const element = DOMManager.pathElement();
+		if (!element || gPathEditing) { return; }
+		gPathEditing = true;
+		gPathOriginal = element.textContent || "";
+		element.setAttribute("contenteditable", "plaintext-only");
+		element.classList.add("editing");
+		element.focus();
+		const range = document.createRange();
+		range.selectNodeContents(element);
+		const selection = window.getSelection();
+		selection.removeAllRanges();
+		selection.addRange(range);
+	}
+
+	static endPathEdit(revert) {
+		const element = DOMManager.pathElement();
+		if (!element) { return; }
+		gPathEditing = false;
+		element.removeAttribute("contenteditable");
+		element.classList.remove("editing");
+		if (revert) { element.textContent = DOMManager.pathDisplayText(); }
+	}
+
+	static commitPathEdit() {
+		const element = DOMManager.pathElement();
+		if (!element || !gPathEditing) { return; }
+		const value = (element.textContent || "").trim();
+		const unchanged = !value || value === gPathOriginal;
+		DOMManager.endPathEdit(false);
+		if (unchanged) {
+			DOMManager.setPathDisplay();
+		} else {
+			gPathPending = true;
+			gPathPendingId = ++gPathRequestId;
+			DOMManager.setLoading(true);
+			vscode.postMessage({
+				command: "POST.gallery.navigateToPath",
+				path: value,
+				requestId: gPathPendingId,
+			});
+		}
+		element.blur();
+	}
+
+	static cancelPathEdit() {
+		const element = DOMManager.pathElement();
+		DOMManager.endPathEdit(true);
+		if (element) { element.blur(); }
+	}
+
 	static updateToolbar() {
-		const pathElement = document.querySelector(".toolbar .current-path");
-		pathElement.textContent = gRoot.name || gRoot.path || "";
-		pathElement.title = gRoot.path || "";
+		DOMManager.setPathDisplay();
 		document.querySelector(".toolbar .up-button").disabled = !gRoot.canGoUp;
 
 		document.querySelector(".toolbar .view-grid").classList.toggle("active", gViewMode === "grid");
@@ -596,14 +777,14 @@ class DOMManager {
 	static updateSelectionInfo() {
 		const selectionInfo = document.querySelector(".toolbar .selection-info");
 		const selectedCount = gSelection.size;
-		const { folders: folderCount, images: imageCount } = DOMManager.getCounts();
+		const { folders: folderCount, images: fileCount } = DOMManager.getCounts();
 		if (selectionInfo) {
 			if (selectedCount > 0) {
 				selectionInfo.textContent = `${selectedCount} selected`;
 			} else {
 				selectionInfo.textContent = [
 					`${folderCount} folder${folderCount === 1 ? "" : "s"}`,
-					`${imageCount} image${imageCount === 1 ? "" : "s"}`,
+					`${fileCount} file${fileCount === 1 ? "" : "s"}`,
 				].join(", ");
 			}
 		}
@@ -634,6 +815,13 @@ class EventListener {
 		content.addEventListener("dragover", EventListener.onDragOver);
 		content.addEventListener("dragleave", EventListener.onDragLeave);
 		content.addEventListener("drop", EventListener.onDrop);
+		content.addEventListener("contextmenu", EventListener.onContentContextMenu);
+
+		const pathElement = document.querySelector(".toolbar .current-path");
+		pathElement.addEventListener("click", EventListener.onPathClick);
+		pathElement.addEventListener("keydown", EventListener.onPathKeyDown);
+		pathElement.addEventListener("blur", EventListener.onPathBlur);
+		pathElement.addEventListener("paste", EventListener.onPathPaste);
 
 		document.querySelector(".toolbar .up-button").addEventListener(
 			"click", EventListener.navigateUp
@@ -675,8 +863,15 @@ class EventListener {
 		document.addEventListener("keydown", EventListener.onKeyDown);
 		window.addEventListener("dragover", event => event.preventDefault());
 		window.addEventListener("drop", event => event.preventDefault());
+		window.addEventListener("mousedown", event => {
+			if (gContextMenuElement && !gContextMenuElement.contains(event.target)) {
+				hideContextMenu();
+			}
+		});
+		window.addEventListener("scroll", hideContextMenu, true);
 		window.addEventListener("blur", () => {
 			if (gMarquee) { EventListener.onMarqueeUp(); }
+			hideContextMenu();
 		});
 		window.addEventListener("resize", () => {
 			if (gMarquee) { gMarquee.rects = null; }
@@ -1005,6 +1200,7 @@ class EventListener {
 
 		const ids = [...gDragIds];
 		gDragIds = new Set();
+		DOMManager.beginOperation();
 		vscode.postMessage({
 			command: "POST.gallery.moveItems",
 			ids,
@@ -1033,8 +1229,13 @@ class EventListener {
 		if (event.relatedTarget && tooltip.contains(event.relatedTarget)) { return; }
 		const image = tooltip.querySelector("img.image");
 		const text = tooltip.querySelector(".tooltip-text");
-		if (!image || !text || !image.dataset.meta) { return; }
-		text.textContent = EventListener.formatMetadata(image.dataset.meta, image);
+		if (!text || !tooltip.dataset.meta) { return; }
+		text.textContent = EventListener.formatMetadata(
+			tooltip.dataset.meta,
+			image,
+			tooltip.dataset.name || "",
+			tooltip.dataset.kind === "image",
+		);
 	}
 
 	static onContentMouseOut(event) {
@@ -1045,8 +1246,12 @@ class EventListener {
 		if (text) { text.textContent = ""; }
 	}
 
-	static formatMetadata(metadata, image) {
+	static formatMetadata(metadata, image, name = "", isImage = false) {
 		const data = JSON.parse(metadata);
+		// The card may clamp long names to two lines; the hover text always
+		// shows the complete file name.
+		const lines = name ? [name, ""] : [];
+		const typeLine = `Type: ${data.ext || "—"}`;
 
 		let sizeString;
 		if (!data.size || data.size <= 0) {
@@ -1060,10 +1265,11 @@ class EventListener {
 		// Metadata streams in after the first paint; do not show bogus
 		// "0 bytes / 1970" values before the first stat batch arrives.
 		if (!data.size && !data.mtime && !data.ctime) {
-			return [
-				`Dimensions: ${image.naturalWidth} x ${image.naturalHeight}`,
-				`Type: ${data.ext}`,
-			].join("\n");
+			if (isImage && image) {
+				lines.push(`Dimensions: ${image.naturalWidth} x ${image.naturalHeight}`);
+			}
+			lines.push(typeLine);
+			return lines.join("\n");
 		}
 
 		const dateOptions = {
@@ -1077,13 +1283,11 @@ class EventListener {
 		const modified = new Date(data.mtime).toLocaleString("en-US", dateOptions);
 		const created = new Date(data.ctime).toLocaleString("en-US", dateOptions);
 
-		return [
-			`Dimensions: ${image.naturalWidth} x ${image.naturalHeight}`,
-			`Type: ${data.ext}`,
-			`Size: ${sizeString}`,
-			`Modified: ${modified}`,
-			`Created: ${created}`,
-		].join("\n");
+		if (isImage && image) {
+			lines.push(`Dimensions: ${image.naturalWidth} x ${image.naturalHeight}`);
+		}
+		lines.push(typeLine, `Size: ${sizeString}`, `Modified: ${modified}`, `Created: ${created}`);
+		return lines.join("\n");
 	}
 
 	/* ------------------------------ toolbar actions ------------------------------ */
@@ -1124,6 +1328,72 @@ class EventListener {
 		});
 	}
 
+	/* ------------------------------ context menu ------------------------------ */
+
+	static onContentContextMenu(event) {
+		event.preventDefault();
+		const folderItem = event.target.closest(".folder-item[data-kind='folder']");
+		const group = event.target.closest(".folder-group");
+		const parentFolderId = folderItem
+			? folderItem.dataset.id
+			: (group ? group.dataset.id : undefined);
+		showContextMenu(event.clientX, event.clientY, [{
+			label: "New Folder",
+			action: () => EventListener.createFolder(parentFolderId),
+		}]);
+	}
+
+	static createFolder(parentFolderId) {
+		// Keep the spinner visible while the input box is open and the folder
+		// is being created; metadata batches must not clear it.
+		DOMManager.beginOperation();
+		vscode.postMessage({
+			command: "POST.gallery.createFolder",
+			parentFolderId,
+		});
+	}
+
+	static onPathClick() {
+		DOMManager.startPathEdit();
+	}
+
+	static onPathKeyDown(event) {
+		// Enter confirming an IME candidate also fires keydown; never commit or
+		// cancel the edit while a composition is in progress.
+		if (event.isComposing || event.keyCode === 229) { return; }
+		if (!gPathEditing) {
+			if (event.key === "Enter" || event.key === " ") {
+				event.preventDefault();
+				DOMManager.startPathEdit();
+			}
+			return;
+		}
+		if (event.key === "Enter") {
+			event.preventDefault();
+			event.stopPropagation();
+			DOMManager.commitPathEdit();
+			return;
+		}
+		if (event.key === "Escape") {
+			event.preventDefault();
+			event.stopPropagation();
+			DOMManager.cancelPathEdit();
+		}
+	}
+
+	static onPathBlur() {
+		if (!gPathEditing) { return; }
+		DOMManager.endPathEdit(true);
+	}
+
+	static onPathPaste(event) {
+		if (!gPathEditing) { return; }
+		event.preventDefault();
+		const clipboard = event.clipboardData || window.clipboardData;
+		const text = clipboard ? clipboard.getData("text") : "";
+		document.execCommand("insertText", false, text.replace(/[\r\n]+/g, ""));
+	}
+
 	static navigateUp() {
 		if (!gRoot.canGoUp) { return; }
 		DOMManager.setLoading(true);
@@ -1148,6 +1418,10 @@ class EventListener {
 
 	static deleteSelection() {
 		if (gSelection.size === 0) { return; }
+		// Show progress right away: the confirmation dialog and the delete
+		// round-trips can take a moment on remote file systems. Background
+		// metadata batches must not hide this spinner (see renderLoading).
+		DOMManager.beginOperation();
 		vscode.postMessage({
 			command: "POST.gallery.deleteItems",
 			ids: [...gSelection],
@@ -1157,7 +1431,7 @@ class EventListener {
 	static onKeyDown(event) {
 		const target = event.target;
 		if (target && target.closest
-			&& target.closest("button, a, input, select, textarea, [contenteditable='true']")) {
+			&& target.closest("button, a, input, select, textarea, .current-path, [contenteditable='true']")) {
 			return;
 		}
 

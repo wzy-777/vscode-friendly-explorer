@@ -48,7 +48,7 @@ export default class CustomSorter {
      *
      * Subfolders always come first. They follow the active column when it is
      * meaningful for folders (name, modified time, created time); for size and
-     * type they stay in name ascending order. Images are sorted by `valueName`
+     * type they stay in name ascending order. Files are sorted by `valueName`
      * in the requested direction; ties are broken by name in ascending order
      * so the result is deterministic.
      */
@@ -62,12 +62,12 @@ export default class CustomSorter {
 
         const byName = (a: { name: string }, b: { name: string }) => this.comparator(a.name, b.name);
         const folders = [...contents.folders].sort(this.getFolderComparator(byName));
-        const images = [...contents.images].sort(this.getImageComparator(byName));
+        const images = [...contents.images].sort(this.getFileComparator(byName));
         return { folders, images };
     }
 
     /**
-     * Sort the recursive (grouped) view: groups by path ascending, images
+     * Sort the recursive (grouped) view: groups by path ascending, files
      * within each group by the active column.
      */
     public sortRecursive(
@@ -83,7 +83,7 @@ export default class CustomSorter {
             .sort((a, b) => a.path.localeCompare(b.path))
             .map(group => ({
                 ...group,
-                images: [...group.images].sort(this.getImageComparator(byName)),
+                images: [...group.images].sort(this.getFileComparator(byName)),
             }));
     }
 
@@ -103,7 +103,7 @@ export default class CustomSorter {
         }
     }
 
-    private getImageComparator(byName: (a: TImage, b: TImage) => number) {
+    private getFileComparator(byName: (a: TImage, b: TImage) => number) {
         const sign = this.ascending ? +1 : -1;
         switch (this.valueName) {
             case "ext":
