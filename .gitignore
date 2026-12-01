@@ -1,0 +1,8 @@
+**/node_modules/
+**/dist/
+**/out/
+src/test/samples/env/
+src/test/samples/folder*
+.vscode-test-web/
+.claude/
+*.vsix

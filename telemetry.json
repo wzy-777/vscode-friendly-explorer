@@ -1,0 +1,149 @@
+{
+    "events": {
+        "wzy-777.friendly-explorer/gallery.activate": { },
+        "wzy-777.friendly-explorer/gallery.deactivate": { },
+        "wzy-777.friendly-explorer/viewer.activate": { },
+        "wzy-777.friendly-explorer/viewer.deactivate": { },
+        "wzy-777.friendly-explorer/gallery.createPanel": {
+            "duration": {
+                "classification": "SystemMetaData",
+                "purpose": "FeatureInsight",
+                "isMeasurement": true
+            },
+            "folderCount": {
+                "classification": "SystemMetaData",
+                "purpose": "FeatureInsight",
+                "isMeasurement": true
+            },
+            "imageCount": {
+                "classification": "SystemMetaData",
+                "purpose": "FeatureInsight",
+                "isMeasurement": true
+            },
+            "imageSizeMean": {
+                "classification": "SystemMetaData",
+                "purpose": "FeatureInsight",
+                "isMeasurement": true
+            },
+            "imageSizeStd": {
+                "classification": "SystemMetaData",
+                "purpose": "FeatureInsight",
+                "isMeasurement": true
+            }
+        },
+        "wzy-777.friendly-explorer/gallery.messageListener.openImageViewer": {
+            "preview": {
+                "classification": "SystemMetaData",
+                "purpose": "FeatureInsight"
+            }
+        },
+        "wzy-777.friendly-explorer/gallery.messageListener.requestSort": {
+            "valueName": {
+                "classification": "SystemMetaData",
+                "purpose": "FeatureInsight"
+            },
+            "ascending": {
+                "classification": "SystemMetaData",
+                "purpose": "FeatureInsight"
+            }
+        },
+        "wzy-777.friendly-explorer/gallery.messageListener.requestContentDOMs": {
+            "folderCount": {
+                "classification": "SystemMetaData",
+                "purpose": "FeatureInsight",
+                "isMeasurement": true
+            },
+            "imageCount": {
+                "classification": "SystemMetaData",
+                "purpose": "FeatureInsight",
+                "isMeasurement": true
+            },
+            "imageSizeMean": {
+                "classification": "SystemMetaData",
+                "purpose": "FeatureInsight",
+                "isMeasurement": true
+            },
+            "imageSizeStd": {
+                "classification": "SystemMetaData",
+                "purpose": "FeatureInsight",
+                "isMeasurement": true
+            }
+        },
+        "wzy-777.friendly-explorer/gallery.messageListener.setViewMode": {
+            "viewMode": {
+                "classification": "SystemMetaData",
+                "purpose": "FeatureInsight"
+            }
+        },
+        "wzy-777.friendly-explorer/gallery.messageListener.navigate": {
+            "direction": {
+                "classification": "SystemMetaData",
+                "purpose": "FeatureInsight"
+            }
+        },
+        "wzy-777.friendly-explorer/gallery.messageListener.refresh": { },
+        "wzy-777.friendly-explorer/gallery.messageListener.deleteItems": {
+            "useTrash": {
+                "classification": "SystemMetaData",
+                "purpose": "FeatureInsight"
+            },
+            "confirmed": {
+                "classification": "SystemMetaData",
+                "purpose": "FeatureInsight"
+            },
+            "itemCount": {
+                "classification": "SystemMetaData",
+                "purpose": "FeatureInsight",
+                "isMeasurement": true
+            },
+            "folderCount": {
+                "classification": "SystemMetaData",
+                "purpose": "FeatureInsight",
+                "isMeasurement": true
+            },
+            "imageCount": {
+                "classification": "SystemMetaData",
+                "purpose": "FeatureInsight",
+                "isMeasurement": true
+            }
+        },
+        "wzy-777.friendly-explorer/gallery.messageListener.moveItems": {
+            "itemCount": {
+                "classification": "SystemMetaData",
+                "purpose": "FeatureInsight",
+                "isMeasurement": true
+            },
+            "folderCount": {
+                "classification": "SystemMetaData",
+                "purpose": "FeatureInsight",
+                "isMeasurement": true
+            },
+            "imageCount": {
+                "classification": "SystemMetaData",
+                "purpose": "FeatureInsight",
+                "isMeasurement": true
+            },
+            "errorCount": {
+                "classification": "SystemMetaData",
+                "purpose": "FeatureInsight",
+                "isMeasurement": true
+            }
+        },
+        "wzy-777.friendly-explorer/gallery.createFileWatcher.change": {
+            "changeType": {
+                "classification": "SystemMetaData",
+                "purpose": "FeatureInsight"
+            },
+            "folderCount": {
+                "classification": "SystemMetaData",
+                "purpose": "FeatureInsight",
+                "isMeasurement": true
+            },
+            "imageCount": {
+                "classification": "SystemMetaData",
+                "purpose": "FeatureInsight",
+                "isMeasurement": true
+            }
+        }
+    }
+}

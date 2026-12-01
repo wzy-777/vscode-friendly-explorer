@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-label="Friendly Image Explorer">
+  <title>Friendly Image Explorer</title>
+  <defs>
+    <linearGradient id="fexp-sky" gradientUnits="userSpaceOnUse" x1="0" y1="256" x2="256" y2="0">
+      <stop offset="0" stop-color="#05012B"/>
+      <stop offset="0.38" stop-color="#2B2A7E"/>
+      <stop offset="0.66" stop-color="#5555D1"/>
+      <stop offset="0.84" stop-color="#0A6FB8"/>
+      <stop offset="1" stop-color="#00D4FF"/>
+    </linearGradient>
+    <mask id="fexp-moon" maskUnits="userSpaceOnUse" x="0" y="0" width="256" height="256">
+      <rect x="0" y="0" width="256" height="256" fill="#000000"/>
+      <circle cx="194" cy="152" r="13" fill="#FFFFFF"/>
+      <circle cx="198.5" cy="147.5" r="10" fill="#000000"/>
+    </mask>
+  </defs>
+  <rect x="0" y="0" width="256" height="256" rx="58" fill="url(#fexp-sky)"/>
+
+  <!-- top-left: folder, enlarged to the cell, no white tile -->
+  <path d="M50 44 H74 L82 54 H110 A12 12 0 0 1 122 66 V108 A12 12 0 0 1 110 120 H54 A12 12 0 0 1 42 108 V52 A8 8 0 0 1 50 44 Z" fill="#6E6EF5"/>
+  <path d="M42 64 H122 V108 A12 12 0 0 1 110 120 H54 A12 12 0 0 1 42 108 Z" fill="#4A49C8"/>
+
+  <!-- top-right: image thumbnail -->
+  <rect x="134" y="42" width="80" height="80" rx="16" fill="#FFFFFF"/>
+  <path d="M146 104 L164 76 L178 92 L190 82 L204 104 Z" fill="#2B2A7E"/>
+  <circle cx="192" cy="66" r="5.5" fill="#FFD166"/>
+
+  <!-- bottom-left: image thumbnail -->
+  <rect x="42" y="134" width="80" height="80" rx="16" fill="#FFFFFF"/>
+  <path d="M54 196 L72 168 L86 184 L98 174 L112 196 Z" fill="#2B2A7E"/>
+  <circle cx="100" cy="158" r="5.5" fill="#FFD166"/>
+
+  <!-- bottom-right: selected image / viewer -->
+  <rect x="134" y="134" width="80" height="80" rx="16" fill="#2B2A7E"/>
+  <path d="M146 200 L164 164 L178 182 L190 170 L204 200 Z" fill="#FFFFFF"/>
+  <circle cx="194" cy="152" r="13" fill="#FFD166" mask="url(#fexp-moon)"/>
+  <path d="M150 145 L151.5 148.5 L155 150 L151.5 151.5 L150 155 L148.5 151.5 L145 150 L148.5 148.5 Z" fill="#9BEFFF"/>
+  <rect x="130" y="130" width="88" height="88" rx="20" fill="none" stroke="#FFFFFF" stroke-width="4"/>
+</svg>

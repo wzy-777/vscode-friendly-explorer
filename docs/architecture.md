@@ -1,0 +1,40 @@
+# 架构
+
+## 概览
+- 扩展入口 `src/extension.ts`：`activate()` 依次调用 `utils.readPackageJSON` → `telemetry.activate` → `gallery.activate` → `viewer.activate`；`deactivate()` 反向释放。
+- 打包：Webpack 只把 `src/extension.ts` 及其 TS 依赖打成 `dist/extension.js`（`package.json` 的 `main` 指向它）。
+- 激活事件（`package.json`）：`onCommand:fexp.openGallery`、`onWebviewPanel:fexp.gallery`、`onCustomEditor:fexp.viewer`。
+
+## 两个功能入口
+1. **Gallery**（`src/gallery/gallery.ts`）：命令 `fexp.openGallery` → `WebviewPanel`（viewType `fexp.gallery`，`enableScripts` + `retainContextWhenHidden`）。类似 Windows 资源管理器，一次浏览**一个文件夹**：
+   - 用 `utils.readFolder()`（`workspace.fs.readDirectory` + `stat`）读取当前文件夹的直接子文件夹与受支持的图片，不递归。
+   - 双击子文件夹进入；工具栏 Up 按钮（或 Backspace / Alt+Up，macOS 为 Cmd+Up）返回父文件夹，到 workspace 文件夹根为止（`canNavigateUp()`；这样所有图片都落在 webview 的 `localResourceRoots` 内）。
+   - 三种视图：**grid / list**（当前文件夹的直接内容）与 **recursive**（当前根目录下全部图片，用 `utils.readRecursiveGroups()` 按文件夹分组、可展开/折叠）。列表视图的列头可排序（name / size / ext / mtime / ctime，升降序）；递归视图用同一个排序控件对每组内图片排序。
+   - 多选（Ctrl/Cmd+Click、Shift+Click、框选、Ctrl/Cmd+A）后可以删除；在 grid/list 中拖到子文件夹、在 recursive 中拖到文件夹标题即可移动。
+   - 文件操作全部通过 `vscode.workspace.fs`（删除 / `rename` 移动），因而兼容远程文件系统。
+2. **Viewer**（`src/viewer/viewer.ts`）：`CustomReadonlyEditorProvider`，viewType `fexp.viewer`，接管 `package.json` selector 匹配的图片扩展名。
+
+各模块的深入细节见 `src/gallery/AGENTS.md`、`src/viewer/AGENTS.md`。
+
+## Webview 资源加载
+- `HTMLProvider`（`src/html_provider.ts`）通过 `webview.asWebviewUri(Uri.joinPath(context.extensionUri, ...))` 解析 `src/gallery/script.js`、`src/gallery/style.css`、`assets/*`；Viewer 同理解析 `src/viewer/*`。
+- 这些都是运行时文件，未打进 bundle。发布由 `.vscodeignore` 控制：排除 `src/**/*.ts`，保留 js/css 与 `assets/`、`docs/logo-128.png`、`dist/`。
+
+## 数据模型与 ID
+- `src/custom_typings.ts` 用 `declare module 'custom_typings'` 定义 `TImage` / `TSubfolder` / `TFolder`（`TFolder` 表示当前文件夹的即时内容）/ `TImageGroup`（递归视图中的一个文件夹分组）；以 `from 'custom_typings'` 引用。
+- ID 由 `utils.hash256()` 生成：`'H' + sha256(uri.toString())` 截断 16 位；folder 与 image 都用完整 URI，避免不同 scheme/authority 下相同路径冲突。
+- webview 与扩展之间用 **ID** 指定条目（打开、导航、删除、移动），扩展端再解析回 `vscode.Uri`，因此远程路径不会退化为本地路径。
+- `utils.readFolder()` 是直接内容扫描的唯一构造点，`utils.readRecursiveGroups()` 用 `workspace.findFiles` + `getImageGlob()` 构造递归分组；`stat` 失败的条目（扫描期间被删除）会被跳过。
+
+## 支持格式
+- 唯一来源是 `package.json` 的 `customEditors[0].selector[0].filenamePattern`；`utils.getImageExtensions()` 正则解析，`utils.readFolder()` 用它过滤文件（大小写不敏感），`utils.getImageGlob()` 由它生成递归视图与 watcher 的 glob。别再维护第二份扩展名列表。
+
+## 遥测
+- `src/telemetry.ts` 包装 `@vscode/extension-telemetry`。仅当全局 `telemetry.telemetryLevel` 为 `all` / 未设置，且扩展级 `telemetry.fexp.isTelemetryEnabled` 未关闭时上报。
+- 事件清单在根目录 `telemetry.json`，新增事件需同步。
+
+## CSP 与 nonce
+- `utils.nonce` 是模块级固定值（非每次随机）。
+- Gallery：`default-src 'none'`；`script-src 'nonce-...'`；`style-src` / `font-src` / `img-src` 用 `webview.cspSource`（`img-src` 另允许 `https:`）。
+- Viewer：`script-src 'nonce-...'`，并额外从 `https://unpkg.com` 加载 panzoom（`img-src` 允许 `cspSource https:`）。
+- 不要用 `style-src 'unsafe-inline'`；动态定位（框选矩形）通过 CSSOM 设置 `element.style` 是允许的。
