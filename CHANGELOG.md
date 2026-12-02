@@ -3,6 +3,9 @@
 ## [Unreleased]
 ### Added
 - A search box in the toolbar (`Ctrl/Cmd+F` to focus). It filters the complete listing by file name — including files that are offscreen — and shows the match count. `Esc` clears it. In Recursive view, a matching folder label keeps that group's files; otherwise only matching file names remain. Search is cleared when navigating to another folder and preserved across sort/refresh/view switches.
+- **Cut / Copy / Paste** in the context menu. Files and folders (including recursive group headers) can be copied or moved between folders; folder operations are recursive. Existing names are never overwritten, duplicate names and pasting a folder into itself/its descendants are rejected before the file system is touched. Cut items are dimmed until pasted, and the clipboard survives navigation within the panel.
+- **Reveal in VS Code Explorer** in the context menu selects the item in VS Code's built-in Explorer.
+- Displayed file and folder names are now selectable text, so a name can be copied with `Ctrl/Cmd+C`. Dragging from a name selects text; dragging from the thumbnail/icon still moves the item.
 
 ### Performance
 - Grid, List and Recursive views are now virtualized. The webview keeps the full id model but mounts only the rows in (and just around) the viewport; item HTML is requested in pages as you scroll. A folder with 100,000 files no longer creates 100,000 DOM nodes, sends a 50–80 MB HTML payload, or blocks the first paint.

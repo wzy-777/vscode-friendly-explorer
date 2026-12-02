@@ -39,6 +39,9 @@
 - `openImageViewer`：`{ itemId, preview }`；扩展端用 `vscode.open` 在第二列打开。图片会进入 Viewer 自定义编辑器，其他文件进入默认编辑器；双击为常驻（`preview: false`）。
 - `deleteItems`：`{ ids: string[] }`；扩展端弹确认框后用 `workspace.fs.delete`。**只有本地工作区**（`vscode.env.remoteName` 为空且 scheme 为 `file`）使用系统 Trash；远程工作区（远程扩展宿主把 `vscode-remote:` 映射成 `file:`，但 UI 侧提供程序没有 Trash 能力）与虚拟文件系统一律永久删除。多个条目通过 `utils.mapConcurrent()` 有界并发删除，不再逐个等待 RPC。
 - `createFolder`：`{ parentFolderId?: string }`；扩展端在右键的文件夹/分组（缺省为当前根目录）里用 `showInputBox` 询问名称（默认 "New Folder"、自动避开重名，`utils.validateFolderName()` 校验），然后 `workspace.fs.createDirectory` 并 `refresh()`。recursive 视图不显示空文件夹，因此成功后提示切换到 Grid/List。
+- `cutItems` / `copyItems`：`{ ids: string[] }`；扩展端把 ID 解析成 URI 存入面板级剪贴板（跨导航/刷新有效）。`cutItems` 同时让前端把条目置灰；`copyItems` 不置灰。
+- `pasteItems`：`{ targetFolderId?: string }`；把剪贴板内容复制或移动到目标文件夹（缺省为当前根目录）。文件夹复制是递归的；粘贴前检查重名、剪贴板内重名和“目标位于源文件夹内部”，有冲突时整体中止。cut 粘贴后剪贴板只保留失败项。
+- `revealItem`：`{ itemId }`；执行 `revealInExplorer` 在 VS Code 资源管理器中选中该文件/文件夹。
 - `moveItems`：`{ ids: string[], targetFolderId }`；扩展端并行检查重名后用 `workspace.fs.rename` 移动（同样有界并发）。recursive 模式下目标是分组文件夹，已在目标文件夹内的文件会被过滤。取消 / 早退时扩展端回 `responseError` 清除 Loading。
 
 扩展端 → 前端：
@@ -48,6 +51,7 @@
   - `counts: { folders, files, totalFolders, totalFiles }`（前两个是过滤后的数量，后两个是未过滤总数）。
 - `responseItems`：`{ command, generation, revision, requested: id[], items: { id: { html } }, groupBars: { id: { html } } }`。只包含 `requestItems` 要的那一页；`requested` 中未返回的 ID 表示条目已消失，前端不再重复请求。
 - `responseMetadata`：`{ command, generation, images: { id: { size, mtime, ctime, changed } }, folders: { id: { mtime, ctime } }, done }`。`changed` 在“mtime 与上次已知值不同”或“watcher 收到该 URI 的 change 事件”时为 true，前端据此给 `data-src` 追加 cache-buster 并重新加载；其余字段原地更新 `data-meta` 与列表列。默认只覆盖当前可见窗口，`done` 只表示这一批可见 stat 结束。
+- `clipboardState`：`{ count, isCut, ids }`；`ids` 只在 cut 时非空，前端据此给条目/分组栏加 `.cut` 置灰样式。`requestView` 响应后也会补发一次。
 - `responseError`：`{ command, generation, pathRequestId? }`。扫描/导航失败、删除/移动被取消或提前返回、输入路径无效等“不会再发新内容”的情况下，前端据此清除 Loading 状态（只接受不早于当前 generation 的消息）。`pathRequestId` 匹配时才会结束路径框的 pending。
 
 **ID 而非路径**：前端只发送条目 ID，扩展端从当前活动视图的数据（`contents` 或 `recursiveGroups`）解析 `vscode.Uri`，避免 webview 伪造路径，也保证远程 URI 不丢失 scheme/authority。
@@ -71,7 +75,8 @@
 - 单击选中；Ctrl/Cmd+Click 切换；Shift+Click 按完整模型顺序选区间（跨越未挂载的窗口也可以）；空白处拖拽框选（支持边缘自动滚动）；Ctrl/Cmd+A 全选；Esc 清除；Delete 删除；Enter 打开单个选中项。
 - 双击文件条目通过 `vscode.open` 打开（图片进入 Viewer，其他文件进入默认编辑器）；双击文件夹进入（grid/list）。
 - HTML5 拖拽：文件条目 `draggable`，拖到 `.folder-item`（grid/list 的子文件夹卡片，或 recursive 的 `.folder-bar`）上移动；自身/选中文件夹不能作为目标；扩展端再次校验重名与自包含。
-- 在内容区右键打开自定义 `.context-menu`（右键文件夹/分组则作用于该文件夹，否则作用于当前根目录），目前菜单项为 **New Folder**。菜单支持 Esc、上下键、点击外部/滚动/失焦关闭。
+- 在内容区右键打开自定义 `.context-menu`：**Cut / Copy / Paste**、**Reveal in VS Code Explorer**、**New Folder**。右键未选中条目时 Cut/Copy 只作用于该条目；右键已选中条目或空白处作用于整个选择。Paste 的目标是右键的文件夹/分组，空白处为当前根目录。菜单支持 Esc、上下键、点击外部/滚动/失焦关闭，禁用项（空剪贴板的 Paste、多选时的 Reveal）不参与键盘焦点。
+- 文件名/文件夹名是可选文本：mousedown 落在名称上时临时把卡片 `draggable` 设为 false，让浏览器进行文本选择；从缩略图/图标拖动仍然移动条目。选中文本后 `Ctrl/Cmd+C` 走浏览器默认复制，不经过条目剪贴板。
 - recursive 的文件夹栏单击展开/折叠、双击进入该文件夹；工具栏 Expand All / Collapse All 只在该模式显示。
 - 工具栏：Up、Refresh、可编辑路径框（显示完整路径，单击进入编辑，Enter 跳转、Esc 取消）、搜索框（`Ctrl/Cmd+F` 聚焦，按名称子串过滤完整模型，Esc 清空）、删除、grid/list/recursive 切换、排序下拉与升降序箭头；列表表头可点击排序。
 - 路径框的 pending 用自增 `requestId` 关联请求，只有带回相同 id 的 `responseView` / `responseError` 才结束它；IME 组合输入期间（`isComposing` / keyCode 229）的 Enter/Escape 直接忽略。

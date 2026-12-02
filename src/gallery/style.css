@@ -366,6 +366,23 @@ select option {
 	opacity: 0.45;
 }
 
+.gallery-item.cut {
+	opacity: 0.55;
+}
+
+.folder-group.cut > .folder-bar {
+	opacity: 0.55;
+}
+
+/* Displayed names are selectable text so they can be copied. */
+.filename,
+.item-name,
+.list-row .col-name {
+	user-select: text;
+	-webkit-user-select: text;
+	cursor: text;
+}
+
 .grid-view .gallery-item,
 .group-grid .gallery-item {
 	display: flex;
@@ -685,6 +702,22 @@ body.vscode-light .list-file-icon {
 	background-color: var(--vscode-menu-selectionBackground, #094771);
 	color: var(--vscode-menu-selectionForeground, #ffffff);
 	outline: none;
+}
+
+.context-menu-item:disabled {
+	opacity: 0.4;
+	cursor: default;
+}
+
+.context-menu-item:disabled:hover {
+	background-color: transparent;
+	color: inherit;
+}
+
+.context-menu-separator {
+	height: 1px;
+	margin: 4px 2px;
+	background-color: var(--vscode-menu-separatorBackground, rgba(255, 255, 255, 0.12));
 }
 
 /* keep controls reachable in narrow split editors */

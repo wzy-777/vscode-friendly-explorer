@@ -70,6 +70,9 @@ type TItem = {
 	uri: vscode.Uri,
 };
 
+/** An entry remembered by Cut/Copy; URIs survive navigation, ids do not. */
+type TClipboardItem = TItem;
+
 function itemKindLabel(kind: TItem["kind"]) {
 	return kind === "folder" ? "Folder" : kind === "image" ? "Image" : "File";
 }
@@ -138,6 +141,9 @@ class GalleryWebview {
 	private statsRun: { generation: number, done: boolean } | undefined;
 	private statsPreviousMtimes = new Map<string, number>();
 	private statsChangedUris = new Set<string>();
+	/** Cut/Copy clipboard; stored as URIs so navigating does not invalidate it. */
+	private clipboard: { items: TClipboardItem[], isCut: boolean } | undefined;
+	private pasteInProgress = false;
 	private htmlProvider: HTMLProvider | undefined;
 	/** Directories the webview may load resources from; grows when navigating outside them. */
 	private resourceRoots: vscode.Uri[] = [];
@@ -362,6 +368,10 @@ class GalleryWebview {
 			}
 
 			case "POST.gallery.requestView": {
+				if (this.disposed) { return; }
+				// Send immediately (before a possibly slow scan) so a reloaded
+				// webview recovers the cut state even if content is still loading.
+				this.postClipboardState(webview);
 				await this.contentsReady;
 				if (this.disposed) { return; }
 				if (!this.postView(webview)) { return; }
@@ -483,6 +493,22 @@ class GalleryWebview {
 
 			case "POST.gallery.createFolder":
 				await this.createFolder(message.parentFolderId, webview);
+				break;
+
+			case "POST.gallery.cutItems":
+				this.setClipboard(Array.isArray(message.ids) ? message.ids : [], true, webview);
+				break;
+
+			case "POST.gallery.copyItems":
+				this.setClipboard(Array.isArray(message.ids) ? message.ids : [], false, webview);
+				break;
+
+			case "POST.gallery.pasteItems":
+				await this.pasteClipboard(message.targetFolderId, webview);
+				break;
+
+			case "POST.gallery.revealItem":
+				await this.revealItem(message.itemId, webview);
 				break;
 
 			case "POST.gallery.refresh":
@@ -1352,12 +1378,23 @@ class GalleryWebview {
 		if (items.length === 0) { this.postError(webview); return; }
 		const itemIds = new Set(items.map(item => item.id));
 
-		const destinations = new Set<string>();
+		// Windows/NTFS (local or remote) treats README.md and Readme.md as the
+		// same destination; a case-sensitive check would let both through and
+		// one concurrent rename could silently overwrite the other.
+		const caseInsensitive = utils.isWindowsFileUri(target.uri);
+		const destinations = new Map<string, string>();
 		const duplicateNames = new Set<string>();
 		for (const item of items) {
 			const destinationKey = vscode.Uri.joinPath(target.uri, item.name).toString();
-			if (destinations.has(destinationKey)) { duplicateNames.add(item.name); }
-			else { destinations.add(destinationKey); }
+			const key = caseInsensitive ? destinationKey.toLowerCase() : destinationKey;
+			const existing = destinations.get(key);
+			if (existing !== undefined) {
+				// Mark both colliding names so neither reaches the rename loop.
+				duplicateNames.add(existing);
+				duplicateNames.add(item.name);
+			} else {
+				destinations.set(key, item.name);
+			}
 		}
 		const conflictChecks = await utils.mapConcurrent(
 			items,
@@ -1418,6 +1455,250 @@ class GalleryWebview {
 			vscode.window.showErrorMessage(
 				`Friendly File Explorer: Failed to move ${errors.length} item(s): ${errors.join("; ")}`
 			);
+		}
+	}
+
+	/** Resolve ids from the active view to clipboard entries with stable URIs. */
+	private resolveClipboardItems(ids: unknown[]): TClipboardItem[] {
+		const idSet = new Set(ids.filter((id): id is string => typeof id === "string"));
+		const items: TClipboardItem[] = [];
+		const seen = new Set<string>();
+
+		for (const image of this.getActiveImages()) {
+			if (!idSet.has(image.id) || seen.has(image.id)) { continue; }
+			seen.add(image.id);
+			items.push({
+				id: image.id,
+				name: image.name,
+				kind: image.isImage ? "image" : "file",
+				uri: image.uri,
+			});
+		}
+
+		if (this.viewMode === "recursive") {
+			// Group headers are folder entries; selecting one cuts/copies the folder.
+			for (const group of this.recursiveGroups) {
+				if (!idSet.has(group.id) || seen.has(group.id)) { continue; }
+				seen.add(group.id);
+				items.push({ id: group.id, name: group.name, kind: "folder", uri: group.uri });
+			}
+		} else if (this.contents) {
+			for (const folder of this.contents.subfolders) {
+				if (!idSet.has(folder.id) || seen.has(folder.id)) { continue; }
+				seen.add(folder.id);
+				items.push({ id: folder.id, name: folder.name, kind: "folder", uri: folder.uri });
+			}
+		}
+		return items;
+	}
+
+	private postClipboardState(webview: vscode.Webview) {
+		if (this.disposed) { return; }
+		const items = this.clipboard?.items ?? [];
+		webview.postMessage({
+			command: "POST.gallery.clipboardState",
+			count: items.length,
+			isCut: this.clipboard?.isCut === true,
+			// Cut items are dimmed; copied items are not.
+			ids: this.clipboard?.isCut ? items.map(item => item.id) : [],
+		});
+	}
+
+	private setClipboard(ids: unknown[], isCut: boolean, webview: vscode.Webview) {
+		const items = this.resolveClipboardItems(ids);
+		if (items.length === 0) {
+			this.postError(webview);
+			return;
+		}
+		this.clipboard = { items, isCut };
+		this.postClipboardState(webview);
+
+		const folderCount = items.filter(item => item.kind === "folder").length;
+		reporter.sendTelemetryEvent(
+			isCut ? "gallery.messageListener.cutItems" : "gallery.messageListener.copyItems",
+			{},
+			{
+				"itemCount": items.length,
+				"folderCount": folderCount,
+				"fileCount": items.length - folderCount,
+			},
+		);
+		vscode.window.setStatusBarMessage(
+			`Friendly File Explorer: ${isCut ? "Cut" : "Copied"} ${items.length} item${items.length === 1 ? "" : "s"}`,
+			3000,
+		);
+	}
+
+	private resolvePasteTarget(targetFolderId: unknown) {
+		if (typeof targetFolderId !== "string") { return this.rootUri; }
+		const group = this.recursiveGroups.find(candidate => candidate.id === targetFolderId);
+		if (group) { return group.uri; }
+		return this.contents?.subfolders.find(folder => folder.id === targetFolderId)?.uri;
+	}
+
+	private async pasteClipboard(targetFolderId: unknown, webview: vscode.Webview) {
+		const clipboard = this.clipboard;
+		if (!clipboard || clipboard.items.length === 0) {
+			this.postError(webview);
+			return;
+		}
+		if (this.pasteInProgress) {
+			this.postError(webview);
+			return;
+		}
+		const target = this.resolvePasteTarget(targetFolderId);
+		if (!target) {
+			vscode.window.showErrorMessage(
+				"Friendly File Explorer: The target folder is no longer available. Refresh and try again."
+			);
+			this.postError(webview);
+			return;
+		}
+
+		this.pasteInProgress = true;
+		const isCut = clipboard.isCut;
+		const clipboardIds = new Set(clipboard.items.map(item => item.id));
+		try {
+			const destinations = new Set<string>();
+			// Windows/NTFS (local or remote Windows) treats README.md and
+			// Readme.md as the same destination; case-sensitive dedupe would
+			// let two concurrent operations race and one overwrite the other.
+			const caseInsensitive = utils.isWindowsFileUri(target);
+			// Bound the preflight like the operations themselves: a large
+			// multi-selection must not issue one stat round-trip at a time.
+			const checks = await utils.mapConcurrent(
+				clipboard.items,
+				FILE_OPERATION_CONCURRENCY,
+				async item => {
+					// Copying/moving a folder into itself or one of its
+					// descendants would recurse forever or destroy the source.
+					if (utils.isEqualOrParentUri(target, item.uri)) {
+						return { conflict: `${item.name} (target is inside the source)` };
+					}
+					const destination = vscode.Uri.joinPath(target, item.name);
+					const destinationKey = destination.toString();
+					const key = caseInsensitive ? destinationKey.toLowerCase() : destinationKey;
+					if (destinations.has(key)) {
+						return { conflict: `${item.name} (duplicate name)` };
+					}
+					destinations.add(key);
+					try {
+						await vscode.workspace.fs.stat(destination);
+						return { conflict: item.name };
+					} catch {
+						return { item, destination };
+					}
+				},
+			);
+			const conflicts = checks
+				.filter((check): check is { conflict: string } => "conflict" in check)
+				.map(check => check.conflict);
+			const usable = checks
+				.filter((check): check is { item: TClipboardItem, destination: vscode.Uri } =>
+					"item" in check)
+				.map(check => ({ item: check.item, destination: check.destination }));
+
+			if (conflicts.length > 0) {
+				vscode.window.showErrorMessage(
+					`Friendly File Explorer: Cannot paste into "${utils.getUriName(target)}". These names already exist or are invalid: ${conflicts.join(", ")}`
+				);
+				this.postError(webview);
+				return;
+			}
+
+			const results = await utils.mapConcurrent(
+				usable,
+				FILE_OPERATION_CONCURRENCY,
+				async ({ item, destination }) => {
+					try {
+						if (isCut) {
+							this.expectWatcherChange(item.uri, item.kind === "folder", "delete");
+							this.expectWatcherChange(destination, item.kind === "folder", "create", false);
+							await vscode.workspace.fs.rename(item.uri, destination, { overwrite: false });
+						} else {
+							// A folder copy creates descendants; suppress their watcher
+							// creates too, then refresh explicitly.
+							this.expectWatcherChange(
+								destination,
+								item.kind === "folder",
+								"create",
+								item.kind === "folder",
+							);
+							await vscode.workspace.fs.copy(item.uri, destination, { overwrite: false });
+						}
+						return undefined;
+					} catch (error) {
+						return `${item.name}: ${error instanceof Error ? error.message : String(error)}`;
+					}
+				},
+			);
+			const errors = results.filter((message): message is string => typeof message === "string");
+
+			if (isCut && this.clipboard === clipboard) {
+				// Keep only items that failed, so the user can retry the paste.
+				const failedItems = usable
+					.filter((_, index) => typeof results[index] === "string")
+					.map(entry => entry.item);
+				this.clipboard = failedItems.length > 0
+					? { items: failedItems, isCut: true }
+					: undefined;
+				this.postClipboardState(webview);
+			}
+
+			await this.refresh(webview);
+			// Our own watcher events were suppressed. If the rescan failed and
+			// re-posted the old listing (cut items still visible), retry once,
+			// exactly like delete/move. Copies leave the source in place, so
+			// this check is only meaningful for a cut.
+			if (isCut && this.containsAnyItem(clipboardIds)) {
+				this.scheduleRefresh();
+			}
+			reporter.sendTelemetryEvent("gallery.messageListener.pasteItems", {
+				"isCut": isCut.toString(),
+			}, {
+				"itemCount": clipboard.items.length,
+				"errorCount": errors.length,
+			});
+			if (errors.length > 0) {
+				vscode.window.showErrorMessage(
+					`Friendly File Explorer: Failed to ${isCut ? "move" : "copy"} ${errors.length} item(s): ${errors.join("; ")}`
+				);
+			} else {
+				vscode.window.setStatusBarMessage(
+					`Friendly File Explorer: ${isCut ? "Moved" : "Copied"} ${usable.length} item${usable.length === 1 ? "" : "s"}`,
+					3000,
+				);
+			}
+		} finally {
+			this.pasteInProgress = false;
+		}
+	}
+
+	/** Select the item in VS Code's built-in Explorer. */
+	private async revealItem(itemId: unknown, webview: vscode.Webview) {
+		if (typeof itemId !== "string") {
+			this.postError(webview);
+			return;
+		}
+		const item = this.itemById.get(itemId) ?? this.groupById.get(itemId)?.group;
+		if (!item) {
+			this.postError(webview);
+			return;
+		}
+		if (!vscode.workspace.getWorkspaceFolder(item.uri)) {
+			// The gallery can browse above the workspace; the built-in Explorer
+			// only shows workspace contents.
+			void vscode.window.showInformationMessage(
+				"Friendly File Explorer: This item is outside the workspace, so VS Code's Explorer cannot reveal it."
+			);
+			return;
+		}
+		try {
+			await vscode.commands.executeCommand("revealInExplorer", item.uri);
+			reporter.sendTelemetryEvent("gallery.messageListener.revealItem");
+		} catch (error) {
+			this.showError(error);
+			this.postError(webview);
 		}
 	}
 
@@ -1565,6 +1846,8 @@ class GalleryWebview {
 		this.pendingStatIds.clear();
 		this.itemById.clear();
 		this.groupById.clear();
+		this.clipboard = undefined;
+		this.pasteInProgress = false;
 		this.expectedWatcherUris.clear();
 		this.expectedWatcherFolders = [];
 		this.clearScheduledRefresh();

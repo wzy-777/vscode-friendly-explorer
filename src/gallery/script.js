@@ -70,6 +70,9 @@ let gContextMenuElement = null;
 let gSearchTimer = null;
 let gSearchComposing = false;
 let gRenderRaf = 0;
+/** Extension-owned Cut/Copy clipboard (ids are only used for the dimmed cut state). */
+let gClipboard = { count: 0, isCut: false };
+let gCutIds = new Set();
 
 const isMac = /Mac|iPhone|iPad|iPod/.test(navigator.platform || navigator.userAgent);
 
@@ -154,12 +157,21 @@ function showContextMenu(x, y, items) {
 	menu.setAttribute("role", "menu");
 
 	for (const item of items) {
+		if (item.separator) {
+			const separator = document.createElement("div");
+			separator.className = "context-menu-separator";
+			separator.setAttribute("role", "separator");
+			menu.appendChild(separator);
+			continue;
+		}
 		const button = document.createElement("button");
 		button.type = "button";
 		button.className = "context-menu-item";
 		button.setAttribute("role", "menuitem");
 		button.textContent = item.label;
+		button.disabled = item.disabled === true;
 		button.addEventListener("click", () => {
+			if (item.disabled) { return; }
 			hideContextMenu();
 			item.action();
 		});
@@ -167,7 +179,7 @@ function showContextMenu(x, y, items) {
 	}
 
 	menu.addEventListener("keydown", event => {
-		const buttons = [...menu.querySelectorAll(".context-menu-item")];
+		const buttons = [...menu.querySelectorAll(".context-menu-item:not(:disabled)")];
 		const index = buttons.indexOf(document.activeElement);
 		if (event.key === "Escape") {
 			event.preventDefault();
@@ -177,10 +189,12 @@ function showContextMenu(x, y, items) {
 		}
 		if (event.key === "ArrowDown") {
 			event.preventDefault();
-			buttons[(index + 1) % buttons.length].focus();
+			if (buttons.length > 0) { buttons[(index + 1) % buttons.length].focus(); }
 		} else if (event.key === "ArrowUp") {
 			event.preventDefault();
-			buttons[(index - 1 + buttons.length) % buttons.length].focus();
+			if (buttons.length > 0) {
+				buttons[index <= 0 ? buttons.length - 1 : index - 1].focus();
+			}
 		}
 	});
 	menu.addEventListener("focusout", event => {
@@ -195,7 +209,7 @@ function showContextMenu(x, y, items) {
 	menu.style.left = `${Math.max(4, Math.min(x, window.innerWidth - rect.width - 4))}px`;
 	menu.style.top = `${Math.max(4, Math.min(y, window.innerHeight - rect.height - 4))}px`;
 	gContextMenuElement = menu;
-	const first = menu.querySelector(".context-menu-item");
+	const first = menu.querySelector(".context-menu-item:not(:disabled)");
 	if (first) { first.focus(); }
 }
 
@@ -277,6 +291,9 @@ function initMessageListeners() {
 		switch (message.command) {
 			case "POST.gallery.responseView":
 				DOMManager.applyView(message);
+				break;
+			case "POST.gallery.clipboardState":
+				DOMManager.applyClipboardState(message);
 				break;
 			case "POST.gallery.responseItems":
 				DOMManager.applyItems(message);
@@ -677,6 +694,7 @@ class DOMManager {
 
 	static attachItemState(id, element) {
 		if (gSelection.has(id)) { element.classList.add("selected"); }
+		element.classList.toggle("cut", gCutIds.has(id));
 		const meta = gItemMeta.get(id);
 		if (meta) { DOMManager.applyMetaToElement(element, meta); }
 		EventListener.observeImages(element);
@@ -750,6 +768,21 @@ class DOMManager {
 		trimCache(gItemMeta, ITEM_META_CACHE_LIMIT,
 			id => gRenderedItems.has(id));
 		if (message.done) { DOMManager.setLoading(false); }
+	}
+
+	/** Cut items are dimmed; the clipboard itself lives in the extension. */
+	static applyClipboardState(message) {
+		gClipboard = {
+			count: typeof message.count === "number" ? message.count : 0,
+			isCut: message.isCut === true,
+		};
+		gCutIds = new Set(Array.isArray(message.ids) ? message.ids : []);
+		for (const [id, element] of gRenderedItems) {
+			element.classList.toggle("cut", gCutIds.has(id));
+		}
+		for (const [groupId, rendered] of gRenderedGroups) {
+			rendered.section.classList.toggle("cut", gCutIds.has(groupId));
+		}
 	}
 
 	static mergeCardMeta(element, meta) {
@@ -999,7 +1032,9 @@ class DOMManager {
 			} else {
 				bar = document.createElement("button");
 				bar.type = "button";
-				bar.className = "folder-bar virtual-placeholder-bar";
+				// folder-item keeps right-click target detection (Cut/Copy/
+				// Reveal/Paste) working before the real bar HTML arrives.
+				bar.className = "folder-bar folder-item virtual-placeholder-bar";
 				bar.dataset.id = groupId;
 				bar.dataset.kind = "folder";
 				bar.dataset.virtualPlaceholder = "1";
@@ -1033,6 +1068,7 @@ class DOMManager {
 	static updateGroupBar(rendered, group) {
 		const collapsed = gCollapsedGroups.has(group.id);
 		rendered.section.classList.toggle("collapsed", collapsed);
+		rendered.section.classList.toggle("cut", gCutIds.has(group.id));
 		DOMManager.setBarCollapsed(rendered.bar, collapsed);
 		const title = rendered.bar.querySelector(".folder-bar-title");
 		if (title && title.textContent !== group.label) {
@@ -1352,6 +1388,7 @@ class EventListener {
 		content.addEventListener("click", EventListener.onFolderBarClick);
 		content.addEventListener("dblclick", EventListener.onContentDoubleClick);
 		content.addEventListener("mousedown", EventListener.onContentMouseDown);
+		content.addEventListener("mousedown", EventListener.onNameMouseDown);
 		content.addEventListener("mouseover", EventListener.onContentMouseOver);
 		content.addEventListener("mouseout", EventListener.onContentMouseOut);
 		content.addEventListener("dragstart", EventListener.onDragStart);
@@ -1573,6 +1610,55 @@ class EventListener {
 		if (event.target.closest(".gallery-item")) { return; }
 		if (event.target.closest("button, input, select, textarea, a")) { return; }
 		EventListener.startMarquee(event);
+	}
+
+	/**
+	 * Names are selectable text. Disable the card's HTML5 drag for this
+	 * gesture so dragging across the name selects it instead of moving the
+	 * file; dragging from the thumbnail / icon still moves the card.
+	 */
+	static onNameMouseDown(event) {
+		if (event.button !== 0) { return; }
+		const name = event.target.closest(".filename, .item-name, .list-row .col-name");
+		if (!name) { return; }
+		const card = name.closest(".gallery-item");
+		if (!card || card.draggable === false) { return; }
+		card.draggable = false;
+		const startX = event.clientX;
+		const startY = event.clientY;
+		let moved = false;
+		let restored = false;
+
+		const onMove = moveEvent => {
+			if (Math.abs(moveEvent.clientX - startX) > 3
+				|| Math.abs(moveEvent.clientY - startY) > 3) {
+				moved = true;
+			}
+		};
+		const restore = () => {
+			if (restored) { return; }
+			restored = true;
+			card.draggable = true;
+			window.removeEventListener("mousemove", onMove);
+			window.removeEventListener("mouseup", onUp);
+			window.removeEventListener("mousedown", onNextDown, true);
+			window.removeEventListener("blur", restore);
+		};
+		const onUp = () => {
+			// Suppress at the real release, not on a timer: a long text
+			// selection must not turn into a card drag mid-gesture, and the
+			// click after a selection drag must not replace the selection.
+			if (moved) { gSuppressClickUntil = Date.now() + 250; }
+			restore();
+		};
+		const onNextDown = () => { restore(); };
+
+		window.addEventListener("mousemove", onMove);
+		window.addEventListener("mouseup", onUp);
+		// Releases outside the webview are restored on the next interaction,
+		// never on a timer (a timer could re-enable dragging mid-gesture).
+		window.addEventListener("mousedown", onNextDown, true);
+		window.addEventListener("blur", restore);
 	}
 
 	static startMarquee(event) {
@@ -1961,13 +2047,85 @@ class EventListener {
 		event.preventDefault();
 		const folderItem = event.target.closest(".folder-item[data-kind='folder']");
 		const group = event.target.closest(".folder-group");
-		const parentFolderId = folderItem
+		const item = event.target.closest(".gallery-item");
+		const contextId = folderItem
+			? folderItem.dataset.id
+			: (item ? item.dataset.id : undefined);
+		// Paste into the clicked folder/group (a file in Recursive view belongs
+		// to its group), otherwise into the current root.
+		const targetFolderId = folderItem
 			? folderItem.dataset.id
 			: (group ? group.dataset.id : undefined);
-		showContextMenu(event.clientX, event.clientY, [{
-			label: "New Folder",
-			action: () => EventListener.createFolder(parentFolderId),
-		}]);
+
+		// Right-clicking an unselected item acts on that item; right-clicking
+		// a selected item (or empty space) acts on the whole selection.
+		let ids;
+		if (contextId && gSelection.has(contextId)) {
+			ids = [...gSelection];
+		} else if (contextId) {
+			ids = [contextId];
+		} else {
+			ids = [...gSelection];
+		}
+		const revealId = contextId !== undefined
+			? contextId
+			: (gSelection.size === 1 ? [...gSelection][0] : undefined);
+
+		showContextMenu(event.clientX, event.clientY, [
+			{
+				label: "Cut",
+				disabled: ids.length === 0,
+				action: () => EventListener.cutItems(ids),
+			},
+			{
+				label: "Copy",
+				disabled: ids.length === 0,
+				action: () => EventListener.copyItems(ids),
+			},
+			{
+				label: "Paste",
+				disabled: gClipboard.count === 0 || gOperationBusy,
+				action: () => EventListener.pasteItems(targetFolderId),
+			},
+			{ separator: true },
+			{
+				label: "Reveal in VS Code Explorer",
+				disabled: revealId === undefined,
+				action: () => EventListener.revealItem(revealId),
+			},
+			{ separator: true },
+			{
+				label: "New Folder",
+				action: () => EventListener.createFolder(targetFolderId),
+			},
+		]);
+	}
+
+	static cutItems(ids) {
+		if (!Array.isArray(ids) || ids.length === 0) { return; }
+		vscode.postMessage({ command: "POST.gallery.cutItems", ids });
+	}
+
+	static copyItems(ids) {
+		if (!Array.isArray(ids) || ids.length === 0) { return; }
+		vscode.postMessage({ command: "POST.gallery.copyItems", ids });
+	}
+
+	static pasteItems(targetFolderId) {
+		if (gOperationBusy) { return; }
+		DOMManager.beginOperation();
+		vscode.postMessage({
+			command: "POST.gallery.pasteItems",
+			targetFolderId,
+		});
+	}
+
+	static revealItem(itemId) {
+		if (typeof itemId !== "string" || itemId.length === 0) { return; }
+		vscode.postMessage({
+			command: "POST.gallery.revealItem",
+			itemId,
+		});
 	}
 
 	static createFolder(parentFolderId) {

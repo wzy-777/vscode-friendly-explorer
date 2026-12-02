@@ -201,6 +201,57 @@
                 "purpose": "FeatureInsight"
             }
         },
+        "wzy-777.friendly-explorer/gallery.messageListener.cutItems": {
+            "itemCount": {
+                "classification": "SystemMetaData",
+                "purpose": "FeatureInsight",
+                "isMeasurement": true
+            },
+            "folderCount": {
+                "classification": "SystemMetaData",
+                "purpose": "FeatureInsight",
+                "isMeasurement": true
+            },
+            "fileCount": {
+                "classification": "SystemMetaData",
+                "purpose": "FeatureInsight",
+                "isMeasurement": true
+            }
+        },
+        "wzy-777.friendly-explorer/gallery.messageListener.copyItems": {
+            "itemCount": {
+                "classification": "SystemMetaData",
+                "purpose": "FeatureInsight",
+                "isMeasurement": true
+            },
+            "folderCount": {
+                "classification": "SystemMetaData",
+                "purpose": "FeatureInsight",
+                "isMeasurement": true
+            },
+            "fileCount": {
+                "classification": "SystemMetaData",
+                "purpose": "FeatureInsight",
+                "isMeasurement": true
+            }
+        },
+        "wzy-777.friendly-explorer/gallery.messageListener.pasteItems": {
+            "isCut": {
+                "classification": "SystemMetaData",
+                "purpose": "FeatureInsight"
+            },
+            "itemCount": {
+                "classification": "SystemMetaData",
+                "purpose": "FeatureInsight",
+                "isMeasurement": true
+            },
+            "errorCount": {
+                "classification": "SystemMetaData",
+                "purpose": "FeatureInsight",
+                "isMeasurement": true
+            }
+        },
+        "wzy-777.friendly-explorer/gallery.messageListener.revealItem": { },
         "wzy-777.friendly-explorer/gallery.createFileWatcher.change": {
             "changeType": {
                 "classification": "SystemMetaData",
