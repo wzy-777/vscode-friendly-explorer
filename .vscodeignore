@@ -1,6 +1,10 @@
 .vscode/**
 .vscode-test/**
 .vscode-test-web/**
+.claude/**
+.github/**
+tmp/**
+scripts/**
 out/**
 src/test/**
 node_modules/**
@@ -9,10 +13,24 @@ src/**/*.ts
 .yarnrc
 webpack.config.js
 vsc-extension-quickstart.md
+AGENTS.md
+CLAUDE.md
+src/**/AGENTS.md
 **/tsconfig.json
 **/.eslintrc.json
 **/*.map
 **/*.ts
+*.vsix
+
+# tsc --outDir dist leaves unbundled files behind when tests are compiled
+# locally; only the webpack bundle and its chunks belong in the package.
+dist/test/**
+dist/gallery/**
+dist/viewer/**
+dist/custom_typings.js
+dist/html_provider.js
+dist/telemetry.js
+dist/utils.js
 
 docs/**
 !docs/logo-128.png

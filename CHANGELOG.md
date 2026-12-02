@@ -1,6 +1,6 @@
 # Change Log
 
-## [Unreleased]
+## [1.6.0] - 2026-12-02
 ### Added
 - A search box in the toolbar (`Ctrl/Cmd+F` to focus). It filters the complete listing by file name — including files that are offscreen — and shows the match count. `Esc` clears it. In Recursive view, a matching folder label keeps that group's files; otherwise only matching file names remain. Search is cleared when navigating to another folder and preserved across sort/refresh/view switches.
 - **Cut / Copy / Paste** in the context menu. Files and folders (including recursive group headers) can be copied or moved between folders; folder operations are recursive. Existing names are never overwritten, duplicate names and pasting a folder into itself/its descendants are rejected before the file system is touched. Cut items are dimmed until pasted, and the clipboard survives navigation within the panel.
