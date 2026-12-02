@@ -1,23 +1,76 @@
-name: Publish to Marketplace
+name: Publish
 
+# 一次发布，三处同步：
+#   1. VS Code Marketplace
+#   2. Open VSX (VSCodium / Gitpod / Theia)
+#   3. GitHub Release（附带 .vsix）
+# 触发：push 到 production 分支，或在 Actions 页面手动运行。
 on:
   push:
     branches:
-    - production
+      - production
+  workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
-  build:
+  publish:
     runs-on: ubuntu-latest
     steps:
-    - name: Checkout
-      uses: actions/checkout@v3
-    - name: Install Node.js
-      uses: actions/setup-node@v3
-      with:
-        node-version: 16.x
-    - name: Install extension
-      run: npm install
-    - name: Deploy with PAT
-      run: npm run deploy
-      env:
-        VSCE_PAT: ${{ secrets.VSCE_PAT }}
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Read version
+        id: version
+        run: |
+          VERSION=$(node -p "require('./package.json').version")
+          echo "value=$VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Package VSIX
+        run: npx vsce package --out friendly-explorer.vsix
+
+      - name: Publish to VS Code Marketplace
+        run: npx vsce publish --packagePath friendly-explorer.vsix -p "$VSCE_PAT"
+        env:
+          VSCE_PAT: ${{ secrets.VSCE_PAT }}
+
+      - name: Publish to Open VSX
+        run: npx --yes ovsx publish friendly-explorer.vsix -p "$OVSX_PAT"
+        env:
+          OVSX_PAT: ${{ secrets.OVSX_PAT }}
+
+      - name: Ensure version tag
+        env:
+          VERSION: v${{ steps.version.outputs.value }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -f "$VERSION" "$GITHUB_SHA"
+          git push --force origin "$VERSION"
+
+      - name: Generate release notes from CHANGELOG
+        run: node scripts/release-notes.mjs
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: v${{ steps.version.outputs.value }}
+        run: |
+          if gh release view "$VERSION" >/dev/null 2>&1; then
+            echo "Release $VERSION already exists; uploading VSIX."
+            gh release upload "$VERSION" friendly-explorer.vsix --clobber
+          else
+            gh release create "$VERSION" friendly-explorer.vsix \
+              --title "$VERSION" \
+              --notes-file release-notes.md
+          fi
