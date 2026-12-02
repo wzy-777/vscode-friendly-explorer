@@ -1,5 +1,18 @@
 # Change Log
 
+## [Unreleased]
+### Added
+- A search box in the toolbar (`Ctrl/Cmd+F` to focus). It filters the complete listing by file name — including files that are offscreen — and shows the match count. `Esc` clears it. In Recursive view, a matching folder label keeps that group's files; otherwise only matching file names remain. Search is cleared when navigating to another folder and preserved across sort/refresh/view switches.
+
+### Performance
+- Grid, List and Recursive views are now virtualized. The webview keeps the full id model but mounts only the rows in (and just around) the viewport; item HTML is requested in pages as you scroll. A folder with 100,000 files no longer creates 100,000 DOM nodes, sends a 50–80 MB HTML payload, or blocks the first paint.
+- Metadata is read only for items in the current window. A full stat pass now runs only when sorting by size/modified/created; ordinary browsing never walks every file.
+- Item HTML, metadata and group-header caches are bounded (LRU-style), so scrolling through a huge folder does not accumulate unbounded memory.
+
+### Changed
+- New `POST.gallery.requestView` / `responseView`, `requestItems` / `responseItems` and `setSearch` messages; `responseContentDOMs` and `responseOrder` were removed. See `src/gallery/AGENTS.md`.
+- Fixed heights are now part of the virtual-scroll contract: grid rows 210px, list rows 36px, recursive group bars 34px. Keep them in sync with `src/gallery/style.css`.
+
 ## [1.5.0] - 2026-12-01
 ### Added
 - The gallery now lists every file, not only images. Supported images keep their thumbnails; other files show a file-type icon (code, PDF, archive, media, text, binary, or generic). Double-clicking a non-image opens it in its normal editor. Recursive view includes non-image files too (`findFiles('**/*')`), honoring both `files.exclude` and `search.exclude` (so `node_modules` / build output are not flooded into the tree) and ignoring watcher events under those excluded paths.

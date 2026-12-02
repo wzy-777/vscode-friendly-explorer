@@ -16,8 +16,10 @@
 - 每个文件条目带 `isImage`（由 `package.json` 的图片扩展名决定）：图片渲染缩略图，其他文件按扩展名映射到 `assets/file*.svg` 图标（`html_provider.ts` 的 `fileIconKey()`）。非图片条目只 stat、不生成缩略图 URL。
 - 文件按 `valueName`（name / ext / size / ctime / mtime）+ `ascending` 排序，并列时按名称升序。
 - `utils.readFolder()` 读取 `TFolder`（`uri` / `path` / `name` / `images[]` / `subfolders[]`，其中 `images[]` 现在包含所有文件条目）；`utils.readRecursiveGroups()` 读取 `TImageGroup[]`；类型定义在 `custom_typings`。
-- **两阶段扫描**：`readFolder()` / `readRecursiveGroups()` 只发一次 `readDirectory` / `findFiles`，条目的 `size`/`mtime`/`ctime` 先留空（`statsLoaded: false`），面板和首屏内容因此不必等待逐条 `stat`。随后 `utils.statAll()` 以有界并发（32）在后台补齐，`gallery.ts` 按批（200 条）通过 `POST.gallery.responseMetadata` 推送；新扫描会取消旧扫描（generation + `CancellationToken`）。
-- 尚未加载元数据的条目在按 size/mtime/ctime 排序时排到最后；全部加载完成后扩展端重新排序并发送 `POST.gallery.responseOrder`。
+- **两阶段扫描 + 按需 stat**：`readFolder()` / `readRecursiveGroups()` 只发一次 `readDirectory` / `findFiles`，条目的 `size`/`mtime`/`ctime` 先留空（`statsLoaded: false`）。webview 只请求当前可见窗口条目的 HTML，扩展端同时只 stat 这些条目（有界并发 16、每批 64），通过 `POST.gallery.responseMetadata` 推送。只有按 size/mtime/ctime 排序才启动一次全量 stat（`startStatsAll`，并发 32、每批 200）；全部加载完成后重新排序并发送新的 `responseView`。新扫描会取消旧扫描（generation + `CancellationToken`）。
+- **虚拟滚动**：`responseView` 只携带排序后的 ID 数组与计数，不携带条目 HTML。webview 维持完整 ID 模型，但 DOM 中只挂载视口内 + overscan 的条目；滚动时按固定行高计算窗口并向扩展端请求缺失条目的 HTML（`requestItems` / `responseItems`）。grid 行高 210px、list 行高 36px、recursive 文件夹栏 34px，这些常量必须与 `style.css` 的 `grid-auto-rows` / `--fexp-row-height` / `.folder-bar` 高度保持一致。
+- **搜索**：工具栏搜索框（`Ctrl/Cmd+F` 聚焦）按名称子串过滤完整模型；扩展端在 `rebuildView()` 里过滤 folders / images / recursive groups，搜索结果仍走同一套虚拟滚动。recursive 中分组标签/路径命中时保留该组全部文件，否则只保留文件名命中的文件。导航到别的目录会清空搜索，刷新/排序/切换视图保留。
+- 尚未加载元数据的条目在按 size/mtime/ctime 排序时排到最后；全量 stat 完成后扩展端重新排序并发送新的 `responseView`。
 - 递归导航不再重复调用 `readFolder()`（只构造根目录 stub），recursive 视图只需要根的 `name`/`path`。
 - grid <-> list 共享同一份数据，切换时不重扫；只有跨 recursive 边界才重建 watcher 并重新扫描。
 
@@ -25,12 +27,14 @@
 扩展端 `gallery.ts` 的 `messageListener` ↔ 前端 `script.js`。命令以 `POST.gallery.` 前缀：
 
 前端 → 扩展端：
-- `requestContentDOMs`：请求全量内容；扩展端为每个条目生成 HTML，以 JSON 字符串回传。
-- `requestSort`：`{ valueName, ascending }`；排序后只下发 `responseOrder`（ID 顺序），不重建 HTML；前端发现 ID 缺失时回退到 `requestContentDOMs`。
+- `requestView`：请求当前视图模型（`responseView`）。
+- `requestItems`：`{ generation, revision, ids: string[] }`；请求当前窗口缺失条目的 HTML。扩展端返回 `responseItems`，并顺带 stat 这些条目。`revision` 不匹配（期间发生了排序/搜索/刷新）时丢弃。
+- `setSearch`：`{ query: string }`；按名称子串过滤完整模型并下发新的 `responseView`。
+- `requestSort`：`{ valueName, ascending }`；扩展端排序后下发新的 `responseView`（仍是 ID 模型，不重建全量 HTML）。按 size/mtime/ctime 排序会额外启动一次全量 stat。
 - `setViewMode`：`{ viewMode: "grid" | "list" | "recursive" }`；grid <-> list 只重渲染缓存数据；跨 recursive 边界才重建 watcher 并重扫。
 - `navigate`：`{ folderId }`，进入当前视图中的直接子文件夹。
 - `navigateUp`：进入父文件夹（扩展端用 `utils.getParentUri()` 计算；`canNavigateUp()` 在存在父目录时返回 true）。导航消息通过 `queueNavigation()` 串行执行，连续快速点击 Up 不会丢失层级。
-- `navigateToPath`：`{ path: string, requestId: number }`；扩展端用 `utils.resolveFolderPath()` 把路径框输入（绝对路径 / `file://` URI / `//server/share` / 相对路径 / 带引号的 Windows 路径）解析成 URI，校验它确实是文件夹后跳转。Windows 上以 `/` 开头的输入按当前驱动器解析（`/Users` → `C:\Users`，驱动器根的 `..` 归一为驱动器根），只有服务器没有共享名的 `\\server` / `//server` 视为无效路径。`requestId` 会原样带回 `responseContentDOMs` 或 `responseError`，前端据此只结束自己那次请求（避免无关消息清掉 pending）。`localResourceRoots` 在创建面板时就用 `utils.getResourceAnchor()` 覆盖驱动器根（`file:///c:/`）或 UNC 共享根（`file://server/share`）；非 `file` scheme 用**精确目录**而不是 scheme 根（旧版 VS Code 按 fsPath 校验，scheme 根可能不包含远端 Windows 的驱动器路径）。Windows 上 `file:///` 不等于驱动器根，`utils.isEqualOrParentUri()` 也按 fsPath 比较并忽略大小写。正常导航不会改 options；只有跨驱动器/authority 时 `ensureResourceRoot()` 才更新 `webview.options.localResourceRoots`，而 VS Code 此时会重建 webview 文档。
+- `navigateToPath`：`{ path: string, requestId: number }`；扩展端用 `utils.resolveFolderPath()` 把路径框输入（绝对路径 / `file://` URI / `//server/share` / 相对路径 / 带引号的 Windows 路径）解析成 URI，校验它确实是文件夹后跳转。Windows 上以 `/` 开头的输入按当前驱动器解析（`/Users` → `C:\Users`，驱动器根的 `..` 归一为驱动器根），只有服务器没有共享名的 `\\server` / `//server` 视为无效路径。`requestId` 会原样带回 `responseView` 或 `responseError`，前端据此只结束自己那次请求（避免无关消息清掉 pending）。`localResourceRoots` 在创建面板时就用 `utils.getResourceAnchor()` 覆盖驱动器根（`file:///c:/`）或 UNC 共享根（`file://server/share`）；非 `file` scheme 用**精确目录**而不是 scheme 根（旧版 VS Code 按 fsPath 校验，scheme 根可能不包含远端 Windows 的驱动器路径）。Windows 上 `file:///` 不等于驱动器根，`utils.isEqualOrParentUri()` 也按 fsPath 比较并忽略大小写。正常导航不会改 options；只有跨驱动器/authority 时 `ensureResourceRoot()` 才更新 `webview.options.localResourceRoots`，而 VS Code 此时会重建 webview 文档。
 - `refresh`：重新扫描当前文件夹。
 - `openImageViewer`：`{ itemId, preview }`；扩展端用 `vscode.open` 在第二列打开。图片会进入 Viewer 自定义编辑器，其他文件进入默认编辑器；双击为常驻（`preview: false`）。
 - `deleteItems`：`{ ids: string[] }`；扩展端弹确认框后用 `workspace.fs.delete`。**只有本地工作区**（`vscode.env.remoteName` 为空且 scheme 为 `file`）使用系统 Trash；远程工作区（远程扩展宿主把 `vscode-remote:` 映射成 `file:`，但 UI 侧提供程序没有 Trash 能力）与虚拟文件系统一律永久删除。多个条目通过 `utils.mapConcurrent()` 有界并发删除，不再逐个等待 RPC。
@@ -38,34 +42,39 @@
 - `moveItems`：`{ ids: string[], targetFolderId }`；扩展端并行检查重名后用 `workspace.fs.rename` 移动（同样有界并发）。recursive 模式下目标是分组文件夹，已在目标文件夹内的文件会被过滤。取消 / 早退时扩展端回 `responseError` 清除 Loading。
 
 扩展端 → 前端：
-- `responseContentDOMs`：`content` 为 JSON 字符串，包含 `generation`（用于丢弃过期消息）、`root { name, path, displayPath, canGoUp }`（`displayPath` 是给路径框显示的完整路径）、`viewMode`、`sort`、可选的 `pathRequestId`（仅由 `navigateToPath` 触发的响应携带），以及：
-  - grid/list：`folders { id: { html } }`、`images { id: { html } }`（`images` 现在包含所有文件条目，HTML 里区分缩略图/文件图标）。
-  - recursive：`groups { id: { barHtml, label, images: { id: { html } } } }`（`folders` / `images` 为空对象）。
-- `responseMetadata`：`{ command, generation, images: { id: { size, mtime, ctime, changed } }, folders: { id: { mtime, ctime } }, done }`。`changed` 在“mtime 与上次已知值不同”或“watcher 收到该 URI 的 change 事件”时为 true，前端据此给 `data-src` 追加 cache-buster 并重新加载；其余字段原地更新 `data-meta` 与列表列。
-- `responseOrder`：`{ command, generation, viewMode, folders: id[], images: id[], groups: [{ id, images: id[] }] }`。排序后只发送顺序，前端复用已有 DOM 节点重排；若前端缺少某个 ID，则回退到 `requestContentDOMs`。
+- `responseView`：`content` 为 JSON 字符串，包含 `generation`（用于丢弃过期消息）、`revision`（每次视图变化自增，用于丢弃过期的分页响应）、`root { name, path, displayPath, canGoUp }`、`viewMode`、`sort`、`query`、可选的 `pathRequestId`（仅由 `navigateToPath` 触发的响应携带），以及：
+  - grid/list：`folders: id[]`、`images: id[]`（排序 + 搜索过滤后的完整 ID 顺序）。
+  - recursive：`groups: [{ id, label, imageIds: id[] }]`（`folders` / `images` 为空数组）。
+  - `counts: { folders, files, totalFolders, totalFiles }`（前两个是过滤后的数量，后两个是未过滤总数）。
+- `responseItems`：`{ command, generation, revision, requested: id[], items: { id: { html } }, groupBars: { id: { html } } }`。只包含 `requestItems` 要的那一页；`requested` 中未返回的 ID 表示条目已消失，前端不再重复请求。
+- `responseMetadata`：`{ command, generation, images: { id: { size, mtime, ctime, changed } }, folders: { id: { mtime, ctime } }, done }`。`changed` 在“mtime 与上次已知值不同”或“watcher 收到该 URI 的 change 事件”时为 true，前端据此给 `data-src` 追加 cache-buster 并重新加载；其余字段原地更新 `data-meta` 与列表列。默认只覆盖当前可见窗口，`done` 只表示这一批可见 stat 结束。
 - `responseError`：`{ command, generation, pathRequestId? }`。扫描/导航失败、删除/移动被取消或提前返回、输入路径无效等“不会再发新内容”的情况下，前端据此清除 Loading 状态（只接受不早于当前 generation 的消息）。`pathRequestId` 匹配时才会结束路径框的 pending。
 
 **ID 而非路径**：前端只发送条目 ID，扩展端从当前活动视图的数据（`contents` 或 `recursiveGroups`）解析 `vscode.Uri`，避免 webview 伪造路径，也保证远程 URI 不丢失 scheme/authority。
 
-## 客户端 DOM diff
-`DOMManager.updateGlobalDoms()`：
-- grid/list：文件夹与文件节点都按 ID 复用；需要新建时把 HTML 拼接后一次性 `template.innerHTML` 批量解析（超过阈值时），再用 `DocumentFragment` 插入，避免逐条解析。
-- recursive：`.folder-group`、`.folder-bar` 与组内文件都按 ID 复用；bar 只原地更新 `label`、计数、折叠状态与箭头，不重新解析；折叠状态保存在 `gCollapsedGroups`，切回 recursive 或排序/刷新后保留，换目录时清空。
-- `responseOrder` 直接重排已有节点；`responseMetadata` 原地更新元数据/列表列/缩略图 cache-buster，不重建元素。
+## 客户端虚拟滚动
+`DOMManager.applyView()` / `renderView()`：
+- 视图模型是完整的 ID 顺序；DOM 只挂载 `[firstRow - overscan, lastRow + overscan]`。grid 按固定行高 210px + 10px gap 计算行；list 按 36px 行高；recursive 按每组 `34px 文件夹栏 + 1px border + 行数 × 220 + 10px padding` 计算前缀和，二分查找可见组，再在组内按行开窗。
+- 用 `paddingTop` / `paddingBottom`（recursive 的组内是 `.group-grid` 的内边距）撑出总滚动高度，因此滚动条长度与全量渲染一致。
+- 条目按固定 ID 复用；HTML 未到达时先挂 `.virtual-placeholder` 占位（保持行高），到达后原地替换。HTML 缓存上限 3000 条、元数据 5000 条、分组栏 1000 条，当前挂载条目不淘汰。
+- `responseItems` 每批 ≤ 400 个 ID；`revision` 不匹配的分页响应直接丢弃。滚动/排序/搜索以 `requestAnimationFrame` 合并重渲染。
+- 排序/刷新/搜索以“sticky 工具栏下方第一条可见条目 + 行内偏移”为滚动锚点恢复位置；recursive 视图记录组内条目和行内偏移，不会跳回分组标题。视口在内容末尾之外时（resize/折叠后的瞬时状态）窗口会被夹到最后一行，避免挂载整棵树。
+- recursive：`.folder-group` / `.folder-bar` 按 ID 复用；bar 只原地更新 `label`、计数、折叠状态与箭头；折叠状态保存在 `gCollapsedGroups`，排序/刷新/切回视图后保留，换目录时清空；折叠组不挂载组内条目。
+- `responseMetadata` 原地更新元数据/列表列/缩略图 cache-buster，不重建元素；未挂载条目的元数据先缓存，重新挂载时应用。
 - 移除元素前会对其中未加载的 `img[data-src]` 执行 `unobserve`，避免 IntersectionObserver 累积分离节点。
 - 缩略图真实图片加载失败时回退到 `data-placeholder`（初始占位图），保留 `data-src` 以便后续 `changed` 元数据重试；tooltip 的 `Dimensions` 只读取真实图片 `onload` 时缓存的 `data-natural-size`，未加载/失败时不显示，避免把占位图的 150×150（或失败时的 0×0）当成原图尺寸；悬停期间图片加载完成或失败会就地刷新提示。
-- 按排序后的顺序插入，保留懒加载状态与滚动。
-- 选择集按 ID 保留，刷新后自动剔除已消失的条目；选择更新采用新旧集合差量，而非每次全量 toggle。
-- 框选在开始时按文档坐标缓存所有条目矩形，mousemove 只做纯算术判断；内容/排序/折叠/窗口大小变化时失效缓存。`generation` 不匹配的 metadata/order 消息会被忽略。
+- 选择集按 ID 保留，刷新/搜索后自动剔除已不可见的条目；选择更新采用新旧集合差量。Shift+Click 的区间和 Ctrl+A 使用完整 ID 模型（`getItemOrder()`），不依赖 DOM。
+- 框选的矩形只在已挂载条目上测量；滚动（含边缘自动滚动）会先重渲染窗口再失效测量缓存，mousemove 仍只做纯算术判断。
+- `generation` 不匹配的 `responseView` / `responseMetadata` 消息会被忽略。
 
 ## 交互
-- 单击选中；Ctrl/Cmd+Click 切换；Shift+Click 按 DOM 顺序选区间；空白处拖拽框选（支持边缘自动滚动）；Ctrl/Cmd+A 全选；Esc 清除；Delete 删除；Enter 打开单个选中项。
+- 单击选中；Ctrl/Cmd+Click 切换；Shift+Click 按完整模型顺序选区间（跨越未挂载的窗口也可以）；空白处拖拽框选（支持边缘自动滚动）；Ctrl/Cmd+A 全选；Esc 清除；Delete 删除；Enter 打开单个选中项。
 - 双击文件条目通过 `vscode.open` 打开（图片进入 Viewer，其他文件进入默认编辑器）；双击文件夹进入（grid/list）。
 - HTML5 拖拽：文件条目 `draggable`，拖到 `.folder-item`（grid/list 的子文件夹卡片，或 recursive 的 `.folder-bar`）上移动；自身/选中文件夹不能作为目标；扩展端再次校验重名与自包含。
 - 在内容区右键打开自定义 `.context-menu`（右键文件夹/分组则作用于该文件夹，否则作用于当前根目录），目前菜单项为 **New Folder**。菜单支持 Esc、上下键、点击外部/滚动/失焦关闭。
 - recursive 的文件夹栏单击展开/折叠、双击进入该文件夹；工具栏 Expand All / Collapse All 只在该模式显示。
-- 工具栏：Up、Refresh、可编辑路径框（显示完整路径，单击进入编辑，Enter 跳转、Esc 取消）、删除、grid/list/recursive 切换、排序下拉与升降序箭头；列表表头可点击排序。
-- 路径框的 pending 用自增 `requestId` 关联请求，只有带回相同 id 的 `responseContentDOMs` / `responseError` 才结束它；IME 组合输入期间（`isComposing` / keyCode 229）的 Enter/Escape 直接忽略。
+- 工具栏：Up、Refresh、可编辑路径框（显示完整路径，单击进入编辑，Enter 跳转、Esc 取消）、搜索框（`Ctrl/Cmd+F` 聚焦，按名称子串过滤完整模型，Esc 清空）、删除、grid/list/recursive 切换、排序下拉与升降序箭头；列表表头可点击排序。
+- 路径框的 pending 用自增 `requestId` 关联请求，只有带回相同 id 的 `responseView` / `responseError` 才结束它；IME 组合输入期间（`isComposing` / keyCode 229）的 Enter/Escape 直接忽略。
 - Loading 状态由 `renderLoading()` 统一计算：`gScanLoading || gOperationBusy || gPathPending`。后台 `responseMetadata` 的 `done` 只清扫描 loading，不会提前隐藏删除/移动/跳转的进度。
 - 卡片里的文件名最多显示两行（`-webkit-line-clamp`），完整名称在悬停 metadata tooltip 的第一行；`.filename` 必须是 `flex: 0 0 auto`，否则固定高度的卡片在竖长图片下会把文件名压扁裁切。
 
@@ -73,8 +82,8 @@
 - grid/list：文件夹始终排在文件前；按当前列排序：`name` 跟随升/降序，`mtime` / `ctime` 按时间排序，`ext` / `size` 对文件夹无意义，回退为名称升序。
 - recursive（`sortRecursive()`）：分组按路径升序，组内文件按当前列 + 方向。
 - 文件按 `valueName` + `ascending`；文本字段用缓存的 `Intl.Collator`（构造时从设置 `sorting.byPathOptions.*` 读取一次），并列按名称升序。
-- 按 size/mtime/ctime 排序时，`statsLoaded === false` 的条目排在最后；元数据加载完成后扩展端重新排序并下发 `responseOrder`。
-- 排序只重排节点，不重新生成或传输 HTML。
+- 按 size/mtime/ctime 排序时，`statsLoaded === false` 的条目排在最后；全量 stat 完成后扩展端重新排序并下发新的 `responseView`。
+- 排序只改变 ID 模型顺序；webview 重算窗口并复用/按需请求条目 HTML，不会全量重排 DOM。
 
 ## 文件监听
 `GalleryWebview.createFileWatcher()`：

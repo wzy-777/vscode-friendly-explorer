@@ -115,6 +115,12 @@
                 "isMeasurement": true
             }
         },
+        "wzy-777.friendly-explorer/gallery.messageListener.search": {
+            "hasQuery": {
+                "classification": "SystemMetaData",
+                "purpose": "FeatureInsight"
+            }
+        },
         "wzy-777.friendly-explorer/gallery.messageListener.setViewMode": {
             "viewMode": {
                 "classification": "SystemMetaData",

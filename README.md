@@ -14,8 +14,9 @@ VS Code's built-in Explorer is optimized for source code, and the built-in image
 - **Manage files in place**: `Ctrl/Cmd+Click`, `Shift+Click`, a drag selection rectangle, `Ctrl/Cmd+A`; drag items onto a folder to move them; delete with confirmation; right-click to create a **New Folder**.
 - **Three views**: Grid and List show the current folder; Recursive groups every file under the current folder by sub-folder, with collapsible sections and Expand All / Collapse All.
 - **Sortable list**: Name, Size, Type, Date modified, and Date created, ascending or descending.
+- **Search**: press `Ctrl/Cmd+F` (or use the toolbar search box) to filter the complete listing by file name. `Esc` clears the search.
 - **Remote-first**: works over SSH, Dev Containers, WSL, and other remote file systems. There is no separate download step: images are read through VS Code's file system API and displayed in place.
-- **Fast on large folders**: the panel opens immediately, sizes and dates load in the background, and thumbnails are lazy-loaded.
+- **Fast on huge folders**: the gallery is virtualized — a folder with 100,000 files mounts only the cards on screen plus a small overscan, and requests the rest as you scroll. Thumbnails are lazy-loaded and metadata is read for visible items only (a full size/date scan runs only when you sort by those columns).
 - **Lightweight**: the packaged extension is well under 1 MB and has no external service.
 - **Jump anywhere**: click the full path in the toolbar to type an absolute path, a `file://` URI, a `//server/share` UNC path, or a path relative to the current folder.
 

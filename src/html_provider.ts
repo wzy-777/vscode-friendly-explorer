@@ -183,6 +183,16 @@ export default class HTMLProvider {
 				aria-label="Current folder path"
 				title="Current folder path — click to edit"
 			></div>
+			<div class="search-box">
+				<input
+					class="search-input"
+					type="search"
+					placeholder="Search files (Ctrl+F)"
+					spellcheck="false"
+					aria-label="Search files"
+				/>
+				<span class="search-count" hidden></span>
+			</div>
 			<div class="toolbar-spacer"></div>
 			<span class="loading-status" hidden><span class="loading-spinner"></span>Loading…</span>
 			<div class="selection-info"></div>

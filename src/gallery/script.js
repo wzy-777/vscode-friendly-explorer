@@ -1,13 +1,58 @@
 const vscode = acquireVsCodeApi();
 
-let gFolders = {}; // { folderId: { element } }
-let gImages = {}; // { imageId: { element } }
-let gGroups = {}; // recursive view: { groupId: { section, bar, grid } }
+/* ------------------------------ layout constants ------------------------------ */
+
+// These must match src/gallery/style.css (grid-auto-rows, gap, padding, list row height).
+const GRID_ROW_HEIGHT = 210;
+const GRID_GAP = 10;
+const GRID_PITCH = GRID_ROW_HEIGHT + GRID_GAP;
+const GRID_PADDING = 10;
+const GRID_MIN_CARD = 190;
+const LIST_ROW_HEIGHT = 36;
+const GROUP_BAR_HEIGHT = 34;
+const GROUP_BORDER = 1;
+const OVERSCAN_ROWS = 3;
+const GROUP_OVERSCAN_PX = 400;
+const ITEM_REQUEST_CHUNK = 400;
+const ITEM_HTML_CACHE_LIMIT = 3000;
+const ITEM_META_CACHE_LIMIT = 5000;
+const GROUP_BAR_CACHE_LIMIT = 1000;
+const TOOLBAR_HEIGHT = 52;
+const LIST_HEADER_HEIGHT = 30;
+
+/* ------------------------------ state ------------------------------ */
+
+/** Server-provided view model: ids only, counts, sort and search state. */
+let gView = null;
+/** Flat views: folder ids followed by file ids, in display order. */
+let gFlatIds = [];
+let gFolderSet = new Set();
+let gImageSet = new Set();
+/** Every id selectable in the current (filtered) view. */
+let gVisibleIds = new Set();
+/** Recursive view: group id -> { id, label, imageIds }. */
+let gGroupById = new Map();
+/** HTML caches are bounded and cleared whenever the view model changes. */
+let gItemHtml = new Map();
+let gItemMeta = new Map();
+let gGroupBarHtml = new Map();
+let gPendingItemIds = new Set();
+let gPendingGroupIds = new Set();
+let gFailedItemIds = new Set();
+/** Currently mounted item elements (a window, not the whole listing). */
+let gRenderedItems = new Map();
+/** Recursive view: group id -> { section, bar, grid, renderedIds }. */
+let gRenderedGroups = new Map();
+/** item id -> group id, so releasing an item also updates its group. */
+let gRenderedItemGroup = new Map();
+let gGroupLayoutCache = null;
+let gModelOrderCache = null;
+let gCollapseVersion = 0;
+
 let gCollapsedGroups = new Set();
 let gRoot = { name: "", path: "", displayPath: "", canGoUp: false };
 let gSort = { valueName: "name", ascending: true };
 let gViewMode = "grid";
-let gLastViewMode = "grid";
 let gGeneration = 0;
 let gSelection = new Set();
 let gAnchorId = null;
@@ -22,10 +67,11 @@ let gPathOriginal = "";
 let gScanLoading = false;
 let gOperationBusy = false;
 let gContextMenuElement = null;
+let gSearchTimer = null;
+let gSearchComposing = false;
+let gRenderRaf = 0;
 
 const isMac = /Mac|iPhone|iPad|iPod/.test(navigator.platform || navigator.userAgent);
-
-const BATCH_PARSE_THRESHOLD = 20;
 
 const galleryDateFormatter = new Intl.DateTimeFormat(undefined, {
 	year: "numeric",
@@ -52,6 +98,44 @@ function formatGallerySize(size) {
 	}
 	const digits = value >= 100 ? 0 : value >= 10 ? 1 : 2;
 	return `${value.toFixed(digits)} ${units[unitIndex]}`;
+}
+
+function contentTopOf(element) {
+	return element.getBoundingClientRect().top + window.scrollY;
+}
+
+/** CSS auto-fill uses the minimum column width when deciding the count. */
+function gridColumnsForWidth(width) {
+	const available = Math.max(0, width);
+	return Math.max(1, Math.floor((available + GRID_GAP) / (GRID_MIN_CARD + GRID_GAP)));
+}
+
+function computeGridCols(element) {
+	const style = getComputedStyle(element);
+	const horizontalPadding = (parseFloat(style.paddingLeft) || 0)
+		+ (parseFloat(style.paddingRight) || 0);
+	return gridColumnsForWidth(element.clientWidth - horizontalPadding);
+}
+
+/** The recursive group grid is a child with its own 10px horizontal padding. */
+function computeGroupCols(contentElement) {
+	return gridColumnsForWidth(contentElement.clientWidth - GRID_PADDING * 2);
+}
+
+/** Keep an insertion-ordered cache bounded; currently mounted entries are kept. */
+function trimCache(cache, limit, isActive) {
+	let guard = cache.size + 1;
+	while (cache.size > limit && guard-- > 0) {
+		const oldest = cache.keys().next().value;
+		if (oldest === undefined) { break; }
+		if (isActive(oldest)) {
+			const value = cache.get(oldest);
+			cache.delete(oldest);
+			cache.set(oldest, value);
+			continue;
+		}
+		cache.delete(oldest);
+	}
 }
 
 /* ------------------------------ context menu ------------------------------ */
@@ -183,7 +267,7 @@ const imageObserver = new IntersectionObserver(
 function init() {
 	initMessageListeners();
 	EventListener.addAll();
-	DOMManager.requestContentDOMs();
+	DOMManager.requestView();
 }
 
 function initMessageListeners() {
@@ -191,14 +275,14 @@ function initMessageListeners() {
 		const message = event.data;
 		if (!message) { return; }
 		switch (message.command) {
-			case "POST.gallery.responseContentDOMs":
-				DOMManager.updateGlobalDoms(message);
+			case "POST.gallery.responseView":
+				DOMManager.applyView(message);
+				break;
+			case "POST.gallery.responseItems":
+				DOMManager.applyItems(message);
 				break;
 			case "POST.gallery.responseMetadata":
 				DOMManager.applyMetadata(message);
-				break;
-			case "POST.gallery.responseOrder":
-				DOMManager.applyOrder(message);
 				break;
 			case "POST.gallery.responseError":
 				DOMManager.handleError(message);
@@ -214,35 +298,81 @@ class DOMManager {
 		return template.content.firstChild;
 	}
 
-	/** Parse many fragments at once; the browser parser handles a whole batch faster than N template calls. */
-	static parseHTMLList(htmlList) {
-		if (htmlList.length === 0) { return []; }
-		if (htmlList.length < BATCH_PARSE_THRESHOLD) {
-			return htmlList.map(html => DOMManager.htmlToDOM(html));
-		}
-		const template = document.createElement("template");
-		template.innerHTML = htmlList.join("\n");
-		return Array.from(template.content.children);
-	}
-
-	static release(element) {
+	static releaseItem(id) {
+		const element = gRenderedItems.get(id);
 		if (!element) { return; }
 		EventListener.unobserveImages(element);
 		element.remove();
-	}
-
-	static setChildren(parent, elements) {
-		const fragment = document.createDocumentFragment();
-		for (const element of elements) {
-			fragment.appendChild(element);
+		gRenderedItems.delete(id);
+		const groupId = gRenderedItemGroup.get(id);
+		if (groupId !== undefined) {
+			const group = gRenderedGroups.get(groupId);
+			if (group) { group.renderedIds.delete(id); }
+			gRenderedItemGroup.delete(id);
 		}
-		parent.replaceChildren(fragment);
 	}
 
-	static requestContentDOMs() {
+	static releaseGroupItems(rendered) {
+		for (const id of [...rendered.renderedIds]) { DOMManager.releaseItem(id); }
+		rendered.renderedIds.clear();
+	}
+
+	static releaseGroup(groupId) {
+		const rendered = gRenderedGroups.get(groupId);
+		if (!rendered) { return; }
+		DOMManager.releaseGroupItems(rendered);
+		rendered.section.remove();
+		gRenderedGroups.delete(groupId);
+	}
+
+	static releaseAllRendered() {
+		for (const element of gRenderedItems.values()) {
+			EventListener.unobserveImages(element);
+		}
+		gRenderedItems.clear();
+		gRenderedItemGroup.clear();
+		for (const rendered of gRenderedGroups.values()) { rendered.section.remove(); }
+		gRenderedGroups.clear();
+	}
+
+	/** Order mounted elements without touching elements outside the window. */
+	static syncChildren(parent, elements) {
+		let cursor = parent.firstChild;
+		for (const element of elements) {
+			if (element === cursor) {
+				cursor = cursor.nextSibling;
+			} else {
+				parent.insertBefore(element, cursor);
+			}
+		}
+	}
+
+	static requestView() {
 		DOMManager.setLoading(true);
+		vscode.postMessage({ command: "POST.gallery.requestView" });
+	}
+
+	/** Ask the extension for HTML of ids that are not cached or in flight. */
+	static requestItems(ids) {
+		if (!gView || ids.length === 0) { return; }
+		const missing = [];
+		for (const id of ids) {
+			if (gItemHtml.has(id) || gGroupBarHtml.has(id)) { continue; }
+			if (gPendingItemIds.has(id) || gPendingGroupIds.has(id)
+				|| gFailedItemIds.has(id)) { continue; }
+			missing.push(id);
+		}
+		if (missing.length === 0) { return; }
+		const chunk = missing.slice(0, ITEM_REQUEST_CHUNK);
+		for (const id of chunk) {
+			if (gGroupById.has(id)) { gPendingGroupIds.add(id); }
+			else { gPendingItemIds.add(id); }
+		}
 		vscode.postMessage({
-			command: "POST.gallery.requestContentDOMs",
+			command: "POST.gallery.requestItems",
+			generation: gGeneration,
+			revision: gView.revision,
+			ids: chunk,
 		});
 	}
 
@@ -280,252 +410,345 @@ class DOMManager {
 		DOMManager.setLoading(false);
 	}
 
-	static updateGlobalDoms(message) {
+	static scheduleRender() {
+		if (gRenderRaf) { return; }
+		gRenderRaf = requestAnimationFrame(() => {
+			gRenderRaf = 0;
+			DOMManager.renderView();
+		});
+	}
+
+	static renderView() {
+		if (!gView) { return; }
+		const contentElement = document.querySelector(".gallery-content");
+		if (!contentElement) { return; }
+		if (gView.viewMode === "recursive") {
+			DOMManager.renderRecursive(contentElement);
+		} else {
+			DOMManager.renderFlat(contentElement);
+		}
+		if (gMarquee) { gMarquee.rects = null; }
+	}
+
+	/* ------------------------------ view model ------------------------------ */
+
+	static applyView(message) {
 		const content = JSON.parse(message.content);
-		if (typeof content.generation === "number") { gGeneration = content.generation; }
+		const previousRootPath = gRoot.path;
+		const previousQuery = gView ? gView.query : "";
+		const anchor = gView ? DOMManager.captureAnchor() : null;
+
+		gGeneration = typeof content.generation === "number" ? content.generation : gGeneration;
 		hideContextMenu();
-		// Only the matching path response ends a go-to-path request; an
-		// unrelated re-render must not rewrite the box or hide the spinner.
 		DOMManager.clearPathPending(content.pathRequestId);
 		DOMManager.endOperation();
 		DOMManager.setLoading(false);
 
-		const rootChanged = gRoot.path !== content.root.path;
-		const modeChanged = content.viewMode !== gLastViewMode;
-		gLastViewMode = content.viewMode;
-		gViewMode = content.viewMode;
 		gRoot = content.root;
 		gSort = content.sort;
+		gViewMode = content.viewMode;
+		gView = content;
 
-		// Reset collapse state before sync so reused group sections are expanded
-		// in the new directory (in the old code the set was cleared afterwards,
-		// leaving the sections visually collapsed).
-		if (rootChanged) { gCollapsedGroups.clear(); }
-
-		const contentElement = document.querySelector(".gallery-content");
-		let elements;
-		let emptyText;
-		if (gViewMode === "recursive") {
-			if (modeChanged) { gFolders = {}; }
-			elements = DOMManager.syncRecursive(content, modeChanged);
-			contentElement.classList.remove("grid-view", "list-view");
-			contentElement.classList.add("recursive-view");
-			emptyText = "No files found in this folder tree.";
-		} else {
-			if (modeChanged) { gGroups = {}; }
-			elements = DOMManager.syncFlat(content, modeChanged);
-			contentElement.classList.toggle("grid-view", gViewMode === "grid");
-			contentElement.classList.toggle("list-view", gViewMode === "list");
-			contentElement.classList.remove("recursive-view");
-			emptyText = "No files or subfolders found in this folder.";
-		}
-
-		if (elements.length === 0) {
-			const empty = document.createElement("p");
-			empty.className = "empty";
-			empty.textContent = emptyText;
-			contentElement.replaceChildren(empty);
-		} else {
-			DOMManager.setChildren(contentElement, elements);
-		}
-
+		DOMManager.rebuildIndexes(content);
+		const rootChanged = previousRootPath !== content.root.path;
+		const queryChanged = previousQuery !== (content.query || "");
 		if (rootChanged) {
-			window.scrollTo(0, 0);
+			gCollapsedGroups.clear();
+			// A debounced search typed in the previous folder must not follow us.
+			if (gSearchTimer) {
+				clearTimeout(gSearchTimer);
+				gSearchTimer = null;
+			}
+			gSearchComposing = false;
 		}
-		if (gMarquee) { gMarquee.rects = null; }
 
+		DOMManager.resetRenderState();
+		DOMManager.syncSearchInput(content, rootChanged);
 		DOMManager.pruneSelection();
 		DOMManager.updateToolbar();
+
+		// Render once so the virtual spacers restore the full scroll height,
+		// otherwise scrollTo() would be clamped on the just-emptied container.
+		DOMManager.renderView();
+		if (rootChanged || queryChanged) {
+			window.scrollTo(0, 0);
+			// Make sure the mounted window matches the reset scroll position.
+			DOMManager.renderView();
+		} else if (anchor && DOMManager.restoreAnchor(anchor)) {
+			// The first render mounted the top window; mount the anchor window.
+			DOMManager.renderView();
+		}
 	}
 
-	static syncFlat(content, modeChanged) {
-		const folderIds = Object.keys(content.folders);
-		const imageIds = Object.keys(content.images);
-		const nextFolders = {};
-		const nextImages = {};
-		const queue = [];
-
-		for (const id of folderIds) {
-			const previous = gFolders[id];
-			if (previous && !modeChanged) {
-				nextFolders[id] = previous;
-			} else {
-				queue.push({
-					id,
-					html: content.folders[id].html,
-					previous: previous || null,
-					isImage: false,
-					target: nextFolders,
-				});
+	static rebuildIndexes(content) {
+		gFlatIds = content.viewMode === "recursive"
+			? []
+			: (content.folders || []).concat(content.images || []);
+		gFolderSet = new Set(content.folders || []);
+		gImageSet = new Set();
+		gGroupById = new Map();
+		if (content.viewMode === "recursive") {
+			for (const group of content.groups || []) {
+				gGroupById.set(group.id, group);
+				for (const id of group.imageIds) { gImageSet.add(id); }
 			}
+		} else {
+			for (const id of content.images || []) { gImageSet.add(id); }
 		}
-		for (const id of imageIds) {
-			const previous = gImages[id];
-			if (previous && !modeChanged) {
-				nextImages[id] = previous;
-			} else {
-				queue.push({
-					id,
-					html: content.images[id].html,
-					previous: previous || null,
-					isImage: true,
-					target: nextImages,
-				});
-			}
-		}
-
-		DOMManager.materialize(queue);
-
-		for (const [id, entry] of Object.entries(gFolders)) {
-			if (!nextFolders[id]) { DOMManager.release(entry.element); }
-		}
-		for (const [id, entry] of Object.entries(gImages)) {
-			if (!nextImages[id]) { DOMManager.release(entry.element); }
-		}
-
-		gFolders = nextFolders;
-		gImages = nextImages;
-
-		const elements = [];
-		for (const id of folderIds) { elements.push(nextFolders[id].element); }
-		for (const id of imageIds) { elements.push(nextImages[id].element); }
-		return elements;
+		gVisibleIds = new Set();
+		for (const id of gFolderSet) { gVisibleIds.add(id); }
+		for (const id of gImageSet) { gVisibleIds.add(id); }
+		gGroupLayoutCache = null;
+		gModelOrderCache = null;
 	}
 
-	static materialize(queue) {
-		if (queue.length === 0) { return; }
-		const elements = DOMManager.parseHTMLList(queue.map(item => item.html));
-		queue.forEach((item, index) => {
-			if (item.previous) { DOMManager.release(item.previous.element); }
-			const element = elements[index];
-			if (item.isImage) { EventListener.observeImages(element); }
-			item.target[item.id] = { element };
-		});
+	static resetRenderState() {
+		DOMManager.releaseAllRendered();
+		const contentElement = document.querySelector(".gallery-content");
+		if (contentElement) { contentElement.replaceChildren(); }
+		gItemHtml.clear();
+		gItemMeta.clear();
+		gGroupBarHtml.clear();
+		gPendingItemIds.clear();
+		gPendingGroupIds.clear();
+		gFailedItemIds.clear();
+		gGroupLayoutCache = null;
+		gModelOrderCache = null;
 	}
 
-	static syncRecursive(content, modeChanged) {
-		const groupEntries = Object.entries(content.groups || {});
-		const nextGroups = {};
-		const nextImages = {};
-		const queue = [];
-		const plans = [];
+	/* ------------------------------ anchor ------------------------------ */
 
-		for (const [groupId, group] of groupEntries) {
-			const previousGroup = gGroups[groupId];
-			let section;
-			let bar;
-			let grid;
-			if (previousGroup && !modeChanged) {
-				section = previousGroup.section;
-				bar = previousGroup.bar;
-				grid = previousGroup.grid;
-			} else {
-				if (previousGroup) { DOMManager.release(previousGroup.section); }
-				section = document.createElement("div");
-				section.className = "folder-group";
-				section.dataset.id = groupId;
-				bar = DOMManager.htmlToDOM(group.barHtml);
-				grid = document.createElement("div");
-				grid.className = "group-grid";
-				section.append(bar, grid);
-			}
+	static flatColumns(contentElement) {
+		return gViewMode === "list" ? 1 : computeGridCols(contentElement);
+	}
 
-			const imageIds = Object.keys(group.images || {});
-			for (const imageId of imageIds) {
-				const previous = gImages[imageId];
-				if (previous && !modeChanged) {
-					nextImages[imageId] = previous;
-				} else {
-					queue.push({
-						id: imageId,
-						html: group.images[imageId].html,
-						previous: previous || null,
-						isImage: true,
-						target: nextImages,
-					});
+	static flatPitch() {
+		return gViewMode === "list" ? LIST_ROW_HEIGHT : GRID_PITCH;
+	}
+
+	static flatBasePadding() {
+		return gViewMode === "list" ? 0 : GRID_PADDING;
+	}
+
+	/** Height of the sticky overlays covering the top of the content. */
+	static stickyOffset() {
+		return TOOLBAR_HEIGHT + (gViewMode === "list" ? LIST_HEADER_HEIGHT : 0);
+	}
+
+	/**
+	 * Capture the item at the first pixel below the sticky header, plus its
+	 * offset within the row. Capturing the raw viewport top would anchor the
+	 * hidden row above the toolbar and lose the partial-row offset.
+	 */
+	static captureAnchor() {
+		const contentElement = document.querySelector(".gallery-content");
+		if (!contentElement || !gView) { return null; }
+		const contentTop = contentTopOf(contentElement);
+		const sticky = DOMManager.stickyOffset();
+		const visibleTop = window.scrollY + sticky - contentTop;
+		if (gView.viewMode === "recursive") {
+			const layout = DOMManager.groupLayout(contentElement);
+			const entries = layout.entries;
+			if (entries.length === 0) { return null; }
+			let entry = entries[entries.length - 1];
+			for (const candidate of entries) {
+				if (candidate.top + candidate.height > Math.max(0, visibleTop)) {
+					entry = candidate;
+					break;
 				}
 			}
-			plans.push({ groupId, group, section, bar, grid, imageIds });
-		}
-
-		DOMManager.materialize(queue);
-
-		const sections = [];
-		for (const plan of plans) {
-			const collapsed = gCollapsedGroups.has(plan.groupId);
-			plan.section.classList.toggle("collapsed", collapsed);
-			DOMManager.setBarCollapsed(plan.bar, collapsed);
-
-			const title = plan.bar.querySelector(".folder-bar-title");
-			if (title && typeof plan.group.label === "string") {
-				title.textContent = plan.group.label;
+			if (entry.collapsed) {
+				return {
+					kind: "group",
+					id: entry.group.id,
+					offset: Math.max(0, Math.min(entry.height - 1, visibleTop - entry.top)),
+				};
 			}
-			const countElement = plan.bar.querySelector(".folder-bar-count");
-			if (countElement) {
-				const count = plan.imageIds.length;
-				countElement.textContent = `${count} file${count === 1 ? "" : "s"}`;
-			}
-
-			const imageElements = plan.imageIds.map(id => nextImages[id].element);
-			DOMManager.setChildren(plan.grid, imageElements);
-			nextGroups[plan.groupId] = { section: plan.section, bar: plan.bar, grid: plan.grid };
-			sections.push(plan.section);
+			const gridTop = entry.top + GROUP_BAR_HEIGHT + GRID_PADDING;
+			const row = Math.max(0, Math.min(entry.rows - 1,
+				Math.floor((visibleTop - gridTop) / GRID_PITCH)));
+			const index = Math.max(0, Math.min(
+				entry.group.imageIds.length - 1,
+				row * entry.cols,
+			));
+			const rowTop = gridTop + row * GRID_PITCH;
+			return {
+				kind: "item",
+				id: entry.group.imageIds[index],
+				groupId: entry.group.id,
+				// May be negative in the padding above the first row; that keeps
+				// the restore position exact at the very top of the list.
+				offset: Math.max(-GRID_PITCH, Math.min(GRID_PITCH - 1, visibleTop - rowTop)),
+			};
 		}
-
-		for (const [groupId, entry] of Object.entries(gGroups)) {
-			if (!nextGroups[groupId]) { DOMManager.release(entry.section); }
-		}
-		for (const [imageId, entry] of Object.entries(gImages)) {
-			if (!nextImages[imageId]) { DOMManager.release(entry.element); }
-		}
-
-		gGroups = nextGroups;
-		gImages = nextImages;
-		return sections;
+		if (gFlatIds.length === 0) { return null; }
+		const base = DOMManager.flatBasePadding();
+		const pitch = DOMManager.flatPitch();
+		const cols = DOMManager.flatColumns(contentElement);
+		const y = visibleTop - base;
+		const totalRows = Math.max(1, Math.ceil(gFlatIds.length / cols));
+		const row = Math.max(0, Math.min(totalRows - 1, Math.floor(y / pitch)));
+		const index = Math.min(gFlatIds.length - 1, row * cols);
+		const rowTop = base + row * pitch;
+		return {
+			kind: "item",
+			id: gFlatIds[index],
+			// rowTop already includes the base padding; do not subtract it twice.
+			offset: Math.max(-pitch, Math.min(pitch - 1, visibleTop - rowTop)),
+		};
 	}
 
-	static setBarCollapsed(bar, collapsed) {
-		if (!bar) { return; }
-		bar.dataset.state = collapsed ? "collapsed" : "expanded";
-		const arrow = bar.querySelector(".folder-arrow");
-		if (arrow) {
-			arrow.src = collapsed ? arrow.dataset.chevronRight : arrow.dataset.chevronDown;
+	static restoreAnchor(anchor) {
+		if (!anchor || !gView) { return false; }
+		const contentElement = document.querySelector(".gallery-content");
+		if (!contentElement) { return false; }
+		const contentTop = contentTopOf(contentElement);
+		const sticky = DOMManager.stickyOffset();
+		const offset = typeof anchor.offset === "number" ? anchor.offset : 0;
+
+		if (gView.viewMode === "recursive") {
+			const layout = DOMManager.groupLayout(contentElement);
+			const entry = anchor.kind === "item" && anchor.groupId !== undefined
+				? layout.entries.find(candidate => candidate.group.id === anchor.groupId)
+				: layout.entries.find(candidate => candidate.group.id === anchor.id);
+			if (!entry) { return false; }
+			if (anchor.kind === "group") {
+				const groupOffset = Math.max(0, Math.min(entry.height - 1, offset));
+				window.scrollTo(0, Math.max(0, contentTop + entry.top + groupOffset - sticky));
+				return true;
+			}
+			if (entry.collapsed) {
+				// Its item is hidden now; show the group header instead.
+				window.scrollTo(0, Math.max(0, contentTop + entry.top - sticky));
+				return true;
+			}
+			const index = entry.group.imageIds.indexOf(anchor.id);
+			if (index < 0) {
+				window.scrollTo(0, Math.max(0, contentTop + entry.top - sticky));
+				return true;
+			}
+			const row = Math.floor(index / entry.cols);
+			const rowTop = entry.top + GROUP_BAR_HEIGHT + GRID_PADDING + row * GRID_PITCH;
+			const rowOffset = Math.max(-GRID_PITCH, Math.min(GRID_PITCH - 1, offset));
+			window.scrollTo(0, Math.max(0, contentTop + rowTop + rowOffset - sticky));
+			return true;
 		}
+
+		if (anchor.kind !== "item") { return false; }
+		const index = gFlatIds.indexOf(anchor.id);
+		if (index < 0) { return false; }
+		const cols = DOMManager.flatColumns(contentElement);
+		const pitch = DOMManager.flatPitch();
+		const base = DOMManager.flatBasePadding();
+		const rowTop = base + Math.floor(index / cols) * pitch;
+		const rowOffset = Math.max(-pitch, Math.min(pitch - 1, offset));
+		window.scrollTo(0, Math.max(0, contentTop + rowTop + rowOffset - sticky));
+		return true;
 	}
 
-	/** Apply batched size/time metadata without rebuilding elements. */
+	/* ------------------------------ item rendering ------------------------------ */
+
+	static ensureItemElement(id, kind) {
+		let element = gRenderedItems.get(id);
+		const html = gItemHtml.get(id);
+		if (element && element.dataset.virtualPlaceholder === "1" && html) {
+			const real = DOMManager.htmlToDOM(html);
+			element.replaceWith(real);
+			gRenderedItems.set(id, real);
+			DOMManager.attachItemState(id, real);
+			return real;
+		}
+		if (element) { return element; }
+		if (html) {
+			element = DOMManager.htmlToDOM(html);
+			DOMManager.attachItemState(id, element);
+		} else {
+			element = document.createElement("div");
+			element.className = "gallery-item virtual-placeholder";
+			if (kind === "folder") { element.className += " folder-item"; }
+			if (gViewMode === "list") { element.className += " list-row"; }
+			element.dataset.id = id;
+			element.dataset.kind = kind;
+			element.dataset.virtualPlaceholder = "1";
+		}
+		gRenderedItems.set(id, element);
+		return element;
+	}
+
+	static attachItemState(id, element) {
+		if (gSelection.has(id)) { element.classList.add("selected"); }
+		const meta = gItemMeta.get(id);
+		if (meta) { DOMManager.applyMetaToElement(element, meta); }
+		EventListener.observeImages(element);
+	}
+
+	static applyMetaToElement(element, meta) {
+		DOMManager.mergeCardMeta(element, meta);
+		const image = element.querySelector("img[data-src]");
+		if (image) { DOMManager.applyImageMeta(image, meta); }
+		if (gViewMode === "list") {
+			// Folders have no size; keep their "—" instead of blanking the cell.
+			if (Number.isFinite(meta.size)) {
+				DOMManager.setText(element, ".col-size", formatGallerySize(meta.size));
+			}
+			DOMManager.setText(element, ".col-mtime", formatGalleryDate(meta.mtime));
+			DOMManager.setText(element, ".col-ctime", formatGalleryDate(meta.ctime));
+		}
+		// A change only needs one cache-busted load. Without this, scrolling an
+		// item out and back would reload its thumbnail every time.
+		if (meta.changed) { meta.changed = false; }
+	}
+
+	static applyItems(message) {
+		if (!gView || message.generation !== gView.generation
+			|| message.revision !== gView.revision) { return; }
+		const items = message.items || {};
+		for (const id of Object.keys(items)) {
+			const html = items[id].html || "";
+			gItemHtml.set(id, html);
+			if (!html) { gFailedItemIds.add(id); }
+		}
+		trimCache(gItemHtml, ITEM_HTML_CACHE_LIMIT,
+			id => gRenderedItems.has(id));
+		const groupBars = message.groupBars || {};
+		for (const id of Object.keys(groupBars)) {
+			const html = groupBars[id].html || "";
+			gGroupBarHtml.set(id, html);
+			if (!html) { gFailedItemIds.add(id); }
+		}
+		trimCache(gGroupBarHtml, GROUP_BAR_CACHE_LIMIT,
+			id => gRenderedGroups.has(id));
+		for (const id of message.requested || []) {
+			gPendingItemIds.delete(id);
+			gPendingGroupIds.delete(id);
+			if (!items[id] && !groupBars[id]) { gFailedItemIds.add(id); }
+		}
+		DOMManager.scheduleRender();
+	}
+
 	static applyMetadata(message) {
-		if (typeof message.generation === "number" && message.generation !== gGeneration) {
-			return;
-		}
-
+		if (!gView || message.generation !== gView.generation) { return; }
 		const images = message.images || {};
 		for (const id of Object.keys(images)) {
-			const entry = gImages[id];
-			if (!entry) { continue; }
 			const meta = images[id];
-			// The card carries data-meta (the tooltip reads it) for images and
-			// non-image files alike; only image cards have a lazy <img>.
-			DOMManager.mergeCardMeta(entry.element, meta);
-			const image = entry.element.querySelector("img[data-src]");
-			if (image) { DOMManager.applyImageMeta(image, meta); }
-			if (gViewMode === "list") {
-				DOMManager.setText(entry.element, ".col-size", formatGallerySize(meta.size));
-				DOMManager.setText(entry.element, ".col-mtime", formatGalleryDate(meta.mtime));
-				DOMManager.setText(entry.element, ".col-ctime", formatGalleryDate(meta.ctime));
+			gItemMeta.set(id, meta);
+			const element = gRenderedItems.get(id);
+			if (element && element.dataset.virtualPlaceholder !== "1") {
+				DOMManager.applyMetaToElement(element, meta);
 			}
 		}
-
 		const folders = message.folders || {};
-		if (gViewMode === "list") {
-			for (const id of Object.keys(folders)) {
-				const entry = gFolders[id];
-				if (!entry) { continue; }
-				DOMManager.setText(entry.element, ".col-mtime", formatGalleryDate(folders[id].mtime));
-				DOMManager.setText(entry.element, ".col-ctime", formatGalleryDate(folders[id].ctime));
+		for (const id of Object.keys(folders)) {
+			const meta = folders[id];
+			gItemMeta.set(id, meta);
+			const element = gRenderedItems.get(id);
+			if (element && element.dataset.virtualPlaceholder !== "1"
+				&& gViewMode === "list") {
+				DOMManager.applyMetaToElement(element, meta);
 			}
 		}
-
+		trimCache(gItemMeta, ITEM_META_CACHE_LIMIT,
+			id => gRenderedItems.has(id));
 		if (message.done) { DOMManager.setLoading(false); }
 	}
 
@@ -588,86 +811,423 @@ class DOMManager {
 		if (node) { node.textContent = text; }
 	}
 
-	/** Reorder existing elements to a new sort order without re-sending HTML. */
-	static applyOrder(message) {
-		if (typeof message.generation === "number" && message.generation !== gGeneration) {
+	/* ------------------------------ flat window ------------------------------ */
+
+	static renderFlat(contentElement) {
+		const total = gFlatIds.length;
+		if (total === 0) {
+			DOMManager.showEmpty(contentElement, gView.query
+				? `No matches for "${gView.query}".`
+				: "No files or subfolders found in this folder.");
 			return;
 		}
-		if (message.viewMode !== gViewMode) { return; }
-		const contentElement = document.querySelector(".gallery-content");
-		const fallback = () => DOMManager.requestContentDOMs();
+		DOMManager.clearEmpty(contentElement);
 
-		if (gViewMode === "recursive") {
-			const groups = Array.isArray(message.groups) ? message.groups : null;
-			if (!groups) { return fallback(); }
-			let imageCount = 0;
-			for (const group of groups) {
-				if (!gGroups[group.id]) { return fallback(); }
-				for (const id of group.images) {
-					if (!gImages[id]) { return fallback(); }
-					imageCount++;
-				}
-			}
-			if (groups.length !== Object.keys(gGroups).length
-				|| imageCount !== Object.keys(gImages).length) {
-				return fallback();
-			}
-			if (groups.length === 0) { return; }
+		const listMode = gViewMode === "list";
+		const cols = listMode ? 1 : computeGridCols(contentElement);
+		const pitch = listMode ? LIST_ROW_HEIGHT : GRID_PITCH;
+		const basePad = listMode ? 0 : GRID_PADDING;
+		const totalRows = Math.max(1, Math.ceil(total / cols));
+		const contentTop = contentTopOf(contentElement);
+		const scrollTop = window.scrollY - contentTop - basePad;
+		const viewport = window.innerHeight;
 
-			const nextGroups = {};
-			const nextImages = {};
-			for (const group of groups) {
-				const entry = gGroups[group.id];
-				const imageElements = [];
-				for (const id of group.images) {
-					nextImages[id] = gImages[id];
-					imageElements.push(gImages[id].element);
-				}
-				DOMManager.setChildren(entry.grid, imageElements);
-				nextGroups[group.id] = entry;
-			}
-			gGroups = nextGroups;
-			gImages = nextImages;
-			DOMManager.setChildren(contentElement, groups.map(group => nextGroups[group.id].section));
-		} else {
-			const folderIds = Array.isArray(message.folders) ? message.folders : [];
-			const imageIds = Array.isArray(message.images) ? message.images : [];
-			if (folderIds.length !== Object.keys(gFolders).length
-				|| imageIds.length !== Object.keys(gImages).length) {
-				return fallback();
-			}
-			if (folderIds.length === 0 && imageIds.length === 0) { return; }
+		let firstRow = Math.floor(Math.max(0, scrollTop) / pitch) - OVERSCAN_ROWS;
+		let lastRow = Math.ceil((Math.max(0, scrollTop) + viewport) / pitch) + OVERSCAN_ROWS;
+		firstRow = Math.max(0, Math.min(firstRow, totalRows - 1));
+		lastRow = Math.max(firstRow, Math.min(lastRow, totalRows - 1));
+		const startIndex = firstRow * cols;
+		const endIndex = Math.min(total, (lastRow + 1) * cols);
 
-			const nextFolders = {};
-			const nextImages = {};
-			for (const id of folderIds) {
-				if (!gFolders[id]) { return fallback(); }
-				nextFolders[id] = gFolders[id];
-			}
-			for (const id of imageIds) {
-				if (!gImages[id]) { return fallback(); }
-				nextImages[id] = gImages[id];
-			}
-			gFolders = nextFolders;
-			gImages = nextImages;
+		contentElement.style.paddingTop = `${basePad + firstRow * pitch}px`;
+		contentElement.style.paddingBottom =
+			`${basePad + Math.max(0, totalRows - 1 - lastRow) * pitch}px`;
 
-			const elements = [];
-			for (const id of folderIds) { elements.push(nextFolders[id].element); }
-			for (const id of imageIds) { elements.push(nextImages[id].element); }
-			DOMManager.setChildren(contentElement, elements);
+		const desiredIds = gFlatIds.slice(startIndex, endIndex);
+		const desired = new Set(desiredIds);
+		for (const id of [...gRenderedItems.keys()]) {
+			if (!desired.has(id)) { DOMManager.releaseItem(id); }
 		}
-		if (gMarquee) { gMarquee.rects = null; }
+		const elements = [];
+		for (const id of desiredIds) {
+			elements.push(DOMManager.ensureItemElement(
+				id,
+				gFolderSet.has(id) ? "folder" : "file",
+			));
+		}
+		DOMManager.syncChildren(contentElement, elements);
+		DOMManager.requestItems(desiredIds);
 	}
 
-	static pruneSelection() {
-		const validIds = new Set([
-			...Object.keys(gFolders),
-			...Object.keys(gImages),
-		]);
-		for (const id of [...gSelection]) {
-			if (!validIds.has(id)) { gSelection.delete(id); }
+	static showEmpty(contentElement, text) {
+		DOMManager.releaseAllRendered();
+		contentElement.style.paddingTop = `${gViewMode === "grid" ? GRID_PADDING : 0}px`;
+		contentElement.style.paddingBottom = "0px";
+		const empty = document.createElement("p");
+		empty.className = "empty";
+		empty.textContent = text;
+		contentElement.replaceChildren(empty);
+	}
+
+	static clearEmpty(contentElement) {
+		const first = contentElement.firstElementChild;
+		if (first && first.classList.contains("empty")) { first.remove(); }
+	}
+
+	/* ------------------------------ recursive window ------------------------------ */
+
+	static groupLayout(contentElement) {
+		const cols = computeGroupCols(contentElement);
+		const key = `${gView.revision}|${gCollapseVersion}|${cols}`;
+		if (gGroupLayoutCache && gGroupLayoutCache.key === key) {
+			return gGroupLayoutCache;
 		}
-		if (gAnchorId && !validIds.has(gAnchorId)) { gAnchorId = null; }
+		const entries = [];
+		const indexById = new Map();
+		let top = 0;
+		for (const group of gView.groups || []) {
+			const collapsed = gCollapsedGroups.has(group.id);
+			const rows = Math.max(1, Math.ceil(group.imageIds.length / cols));
+			const expandedHeight = GROUP_BAR_HEIGHT + GROUP_BORDER
+				+ GRID_PADDING * 2
+				+ rows * GRID_ROW_HEIGHT
+				+ Math.max(0, rows - 1) * GRID_GAP;
+			const height = collapsed
+				? GROUP_BAR_HEIGHT + GROUP_BORDER
+				: expandedHeight;
+			entries.push({ group, top, height, rows, collapsed, cols });
+			indexById.set(group.id, entries.length - 1);
+			top += height;
+		}
+		gGroupLayoutCache = { key, entries, totalHeight: top, indexById, cols };
+		return gGroupLayoutCache;
+	}
+
+	/**
+	 * Index of the first group whose bottom edge is below `y`.
+	 * If `y` is at/past the end, the last group is returned: defaulting to 0
+	 * would make a transient past-end scroll mount the entire tree.
+	 */
+	static findEntryIndex(entries, y) {
+		if (entries.length === 0) { return 0; }
+		let low = 0;
+		let high = entries.length - 1;
+		let answer = entries.length - 1;
+		while (low <= high) {
+			const mid = (low + high) >> 1;
+			if (entries[mid].top + entries[mid].height > y) {
+				answer = mid;
+				high = mid - 1;
+			} else {
+				low = mid + 1;
+			}
+		}
+		return Math.max(0, Math.min(answer, entries.length - 1));
+	}
+
+	static renderRecursive(contentElement) {
+		if (!gView.groups || gView.groups.length === 0) {
+			DOMManager.showEmpty(contentElement, gView.query
+				? `No matches for "${gView.query}".`
+				: "No files found in this folder tree.");
+			return;
+		}
+		DOMManager.clearEmpty(contentElement);
+
+		const layout = DOMManager.groupLayout(contentElement);
+		const entries = layout.entries;
+		const contentTop = contentTopOf(contentElement);
+		// A resize/collapse can leave the scroll offset past the new content
+		// height until the next layout clamp. Never let that mount the whole
+		// tree while we wait for the clamp.
+		const viewTop = Math.min(
+			Math.max(0, window.scrollY - contentTop),
+			Math.max(0, layout.totalHeight - 1),
+		);
+		const viewBottom = viewTop + window.innerHeight;
+
+		const first = DOMManager.findEntryIndex(entries, viewTop - GROUP_OVERSCAN_PX);
+		let last = first;
+		while (last + 1 < entries.length
+			&& entries[last + 1].top < viewBottom + GROUP_OVERSCAN_PX) {
+			last++;
+		}
+		const firstTop = entries[first].top;
+		const lastBottom = entries[last].top + entries[last].height;
+		contentElement.style.paddingTop = `${firstTop}px`;
+		contentElement.style.paddingBottom =
+			`${Math.max(0, layout.totalHeight - lastBottom)}px`;
+
+		for (const groupId of [...gRenderedGroups.keys()]) {
+			const index = layout.indexById.get(groupId);
+			if (index === undefined || index < first || index > last) {
+				DOMManager.releaseGroup(groupId);
+			}
+		}
+
+		const sections = [];
+		for (let index = first; index <= last; index++) {
+			const entry = entries[index];
+			sections.push(DOMManager.ensureGroupSection(entry));
+			DOMManager.renderGroupItems(entry, viewTop, viewBottom);
+		}
+		DOMManager.syncChildren(contentElement, sections);
+
+		const barIds = [];
+		for (let index = first; index <= last; index++) {
+			const groupId = entries[index].group.id;
+			if (!gGroupBarHtml.has(groupId) && !gFailedItemIds.has(groupId)) {
+				barIds.push(groupId);
+			}
+		}
+		DOMManager.requestItems(barIds);
+	}
+
+	static ensureGroupSection(entry) {
+		const groupId = entry.group.id;
+		let rendered = gRenderedGroups.get(groupId);
+		if (!rendered) {
+			const section = document.createElement("div");
+			section.className = "folder-group";
+			section.dataset.id = groupId;
+			const grid = document.createElement("div");
+			grid.className = "group-grid";
+			let bar;
+			const barHtml = gGroupBarHtml.get(groupId);
+			if (barHtml) {
+				bar = DOMManager.htmlToDOM(barHtml);
+			} else {
+				bar = document.createElement("button");
+				bar.type = "button";
+				bar.className = "folder-bar virtual-placeholder-bar";
+				bar.dataset.id = groupId;
+				bar.dataset.kind = "folder";
+				bar.dataset.virtualPlaceholder = "1";
+			}
+			section.append(bar, grid);
+			rendered = { section, bar, grid, renderedIds: new Set(), groupId };
+			gRenderedGroups.set(groupId, rendered);
+		} else if (rendered.bar.dataset.virtualPlaceholder === "1") {
+			const barHtml = gGroupBarHtml.get(groupId);
+			if (barHtml) {
+				const real = DOMManager.htmlToDOM(barHtml);
+				rendered.bar.replaceWith(real);
+				rendered.bar = real;
+			}
+		}
+		DOMManager.updateGroupBar(rendered, entry.group);
+		return rendered.section;
+	}
+
+	static setBarCollapsed(bar, collapsed) {
+		if (!bar) { return; }
+		bar.dataset.state = collapsed ? "collapsed" : "expanded";
+		const arrow = bar.querySelector(".folder-arrow");
+		if (arrow) {
+			const next = collapsed ? arrow.dataset.chevronRight : arrow.dataset.chevronDown;
+			// Re-assigning the same src can retrigger a request on every scroll frame.
+			if (next && arrow.getAttribute("src") !== next) { arrow.src = next; }
+		}
+	}
+
+	static updateGroupBar(rendered, group) {
+		const collapsed = gCollapsedGroups.has(group.id);
+		rendered.section.classList.toggle("collapsed", collapsed);
+		DOMManager.setBarCollapsed(rendered.bar, collapsed);
+		const title = rendered.bar.querySelector(".folder-bar-title");
+		if (title && title.textContent !== group.label) {
+			title.textContent = group.label;
+		}
+		const count = rendered.bar.querySelector(".folder-bar-count");
+		if (count) {
+			const n = group.imageIds.length;
+			const text = `${n} file${n === 1 ? "" : "s"}`;
+			if (count.textContent !== text) { count.textContent = text; }
+		}
+		rendered.bar.dataset.id = group.id;
+	}
+
+	static renderGroupItems(entry, viewTop, viewBottom) {
+		const rendered = gRenderedGroups.get(entry.group.id);
+		if (!rendered) { return; }
+		const grid = rendered.grid;
+		if (entry.collapsed) {
+			DOMManager.releaseGroupItems(rendered);
+			grid.replaceChildren();
+			grid.style.paddingTop = "";
+			grid.style.paddingBottom = "";
+			return;
+		}
+
+		const ids = entry.group.imageIds;
+		const cols = entry.cols;
+		const rows = entry.rows;
+		const gridTop = entry.top + GROUP_BAR_HEIGHT;
+		const localTop = viewTop - gridTop - GRID_PADDING;
+		const localBottom = viewBottom - gridTop - GRID_PADDING;
+		let firstRow = Math.floor(localTop / GRID_PITCH) - 1;
+		let lastRow = Math.ceil(localBottom / GRID_PITCH) + 1;
+		firstRow = Math.max(0, Math.min(firstRow, rows - 1));
+		lastRow = Math.max(firstRow, Math.min(lastRow, rows - 1));
+		const start = firstRow * cols;
+		const end = Math.min(ids.length, (lastRow + 1) * cols);
+
+		grid.style.paddingTop = `${GRID_PADDING + firstRow * GRID_PITCH}px`;
+		grid.style.paddingBottom =
+			`${GRID_PADDING + Math.max(0, rows - 1 - lastRow) * GRID_PITCH}px`;
+
+		const desiredIds = ids.slice(start, end);
+		const desired = new Set(desiredIds);
+		for (const id of [...rendered.renderedIds]) {
+			if (!desired.has(id)) { DOMManager.releaseItem(id); }
+		}
+		const elements = [];
+		for (const id of desiredIds) {
+			rendered.renderedIds.add(id);
+			gRenderedItemGroup.set(id, entry.group.id);
+			elements.push(DOMManager.ensureItemElement(id, "file"));
+		}
+		DOMManager.syncChildren(grid, elements);
+		DOMManager.requestItems(desiredIds);
+	}
+
+	/* ------------------------------ selection ------------------------------ */
+
+	static pruneSelection() {
+		for (const id of [...gSelection]) {
+			if (!gVisibleIds.has(id)) { gSelection.delete(id); }
+		}
+		if (gAnchorId && !gVisibleIds.has(gAnchorId)) { gAnchorId = null; }
+	}
+
+	static getCounts() {
+		const counts = (gView && gView.counts) || {};
+		return {
+			folders: counts.folders || 0,
+			images: counts.files || 0,
+		};
+	}
+
+	static setElementSelected(id, selected) {
+		const element = gRenderedItems.get(id);
+		if (element) { element.classList.toggle("selected", selected); }
+	}
+
+	/** Update selection by diffing against the previous set. */
+	static setSelection(next) {
+		const previous = gSelection;
+		let changed = false;
+		for (const id of previous) {
+			if (!next.has(id)) {
+				DOMManager.setElementSelected(id, false);
+				changed = true;
+			}
+		}
+		for (const id of next) {
+			if (!previous.has(id)) {
+				DOMManager.setElementSelected(id, true);
+				changed = true;
+			}
+		}
+		gSelection = next;
+		if (changed) { DOMManager.updateSelectionInfo(); }
+	}
+
+	static updateSelectionInfo() {
+		const selectionInfo = document.querySelector(".toolbar .selection-info");
+		const selectedCount = gSelection.size;
+		const counts = DOMManager.getCounts();
+		if (selectionInfo) {
+			if (selectedCount > 0) {
+				selectionInfo.textContent = `${selectedCount} selected`;
+			} else if (gView && gView.query) {
+				// In recursive view the "folders" are group headers, not matches.
+				const total = gViewMode === "recursive"
+					? counts.images
+					: counts.folders + counts.images;
+				selectionInfo.textContent = `${total} match${total === 1 ? "" : "es"}`;
+			} else {
+				selectionInfo.textContent = [
+					`${counts.folders} folder${counts.folders === 1 ? "" : "s"}`,
+					`${counts.images} file${counts.images === 1 ? "" : "s"}`,
+				].join(", ");
+			}
+		}
+		const deleteButton = document.querySelector(".toolbar .delete-button");
+		if (deleteButton) { deleteButton.disabled = selectedCount === 0; }
+	}
+
+	/** Only mounted elements need a class update; offscreen state lives in gSelection. */
+	static updateSelectionUI() {
+		for (const [id, element] of gRenderedItems) {
+			element.classList.toggle("selected", gSelection.has(id));
+		}
+		DOMManager.updateSelectionInfo();
+	}
+
+	/**
+	 * Full model order used by Shift+Click and Ctrl/Cmd+A, so ranges and
+	 * "select all" cover items that are not currently mounted.
+	 */
+	static getItemOrder() {
+		if (!gView) { return []; }
+		if (gView.viewMode === "recursive") {
+			if (gModelOrderCache && gModelOrderCache.collapseVersion === gCollapseVersion) {
+				return gModelOrderCache.ids;
+			}
+			const ids = [];
+			for (const group of gView.groups) {
+				if (gCollapsedGroups.has(group.id)) { continue; }
+				for (const id of group.imageIds) { ids.push(id); }
+			}
+			gModelOrderCache = { collapseVersion: gCollapseVersion, ids };
+			return ids;
+		}
+		return gFlatIds;
+	}
+
+	/** Mounted item elements, used by the marquee rectangle measurement. */
+	static getVisibleItemElements() {
+		return Array.from(document.querySelectorAll(".gallery-content .gallery-item"));
+	}
+
+	/* ------------------------------ search ------------------------------ */
+
+	static syncSearchInput(content, force) {
+		const input = document.querySelector(".toolbar .search-input");
+		const value = content.query || "";
+		if (input && (force || document.activeElement !== input)) {
+			if (input.value !== value) { input.value = value; }
+		}
+		DOMManager.updateSearchCount();
+	}
+
+	static updateSearchCount() {
+		const element = document.querySelector(".toolbar .search-count");
+		if (!element) { return; }
+		if (!gView || !gView.query) {
+			element.hidden = true;
+			element.textContent = "";
+			element.title = "";
+			return;
+		}
+		const counts = gView.counts || {};
+		const total = gViewMode === "recursive"
+			? (counts.files || 0)
+			: (counts.folders || 0) + (counts.files || 0);
+		element.hidden = false;
+		element.textContent = `${total}`;
+		element.title = `${total} match${total === 1 ? "" : "es"}`;
+	}
+
+	static commitSearch() {
+		const input = document.querySelector(".toolbar .search-input");
+		if (!input) { return; }
+		if (gSearchTimer) {
+			clearTimeout(gSearchTimer);
+			gSearchTimer = null;
+		}
+		vscode.postMessage({ command: "POST.gallery.setSearch", query: input.value });
 	}
 
 	/* ------------------------------ path bar ------------------------------ */
@@ -780,67 +1340,8 @@ class DOMManager {
 			column.classList.toggle("active", active);
 		}
 
+		DOMManager.updateSearchCount();
 		DOMManager.updateSelectionUI();
-	}
-
-	static getCounts() {
-		return {
-			folders: gViewMode === "recursive"
-				? Object.keys(gGroups).length
-				: Object.keys(gFolders).length,
-			images: Object.keys(gImages).length,
-		};
-	}
-
-	static setElementSelected(id, selected) {
-		const entry = gImages[id] || gFolders[id];
-		if (entry) { entry.element.classList.toggle("selected", selected); }
-	}
-
-	/** Update selection by diffing against the previous set instead of scanning the DOM. */
-	static setSelection(next) {
-		const previous = gSelection;
-		let changed = false;
-		for (const id of previous) {
-			if (!next.has(id)) {
-				DOMManager.setElementSelected(id, false);
-				changed = true;
-			}
-		}
-		for (const id of next) {
-			if (!previous.has(id)) {
-				DOMManager.setElementSelected(id, true);
-				changed = true;
-			}
-		}
-		gSelection = next;
-		if (changed) { DOMManager.updateSelectionInfo(); }
-	}
-
-	static updateSelectionInfo() {
-		const selectionInfo = document.querySelector(".toolbar .selection-info");
-		const selectedCount = gSelection.size;
-		const { folders: folderCount, images: fileCount } = DOMManager.getCounts();
-		if (selectionInfo) {
-			if (selectedCount > 0) {
-				selectionInfo.textContent = `${selectedCount} selected`;
-			} else {
-				selectionInfo.textContent = [
-					`${folderCount} folder${folderCount === 1 ? "" : "s"}`,
-					`${fileCount} file${fileCount === 1 ? "" : "s"}`,
-				].join(", ");
-			}
-		}
-		const deleteButton = document.querySelector(".toolbar .delete-button");
-		if (deleteButton) { deleteButton.disabled = selectedCount === 0; }
-	}
-
-	/** Full selection sync, used after content changes. */
-	static updateSelectionUI() {
-		for (const element of document.querySelectorAll(".gallery-item")) {
-			element.classList.toggle("selected", gSelection.has(element.dataset.id));
-		}
-		DOMManager.updateSelectionInfo();
 	}
 }
 
@@ -865,6 +1366,15 @@ class EventListener {
 		pathElement.addEventListener("keydown", EventListener.onPathKeyDown);
 		pathElement.addEventListener("blur", EventListener.onPathBlur);
 		pathElement.addEventListener("paste", EventListener.onPathPaste);
+
+		const searchInput = document.querySelector(".toolbar .search-input");
+		searchInput.addEventListener("input", EventListener.onSearchInput);
+		searchInput.addEventListener("keydown", EventListener.onSearchKeyDown);
+		searchInput.addEventListener("compositionstart", () => { gSearchComposing = true; });
+		searchInput.addEventListener("compositionend", () => {
+			gSearchComposing = false;
+			EventListener.onSearchInput();
+		});
 
 		document.querySelector(".toolbar .up-button").addEventListener(
 			"click", EventListener.navigateUp
@@ -911,6 +1421,10 @@ class EventListener {
 				hideContextMenu();
 			}
 		});
+		window.addEventListener("scroll", () => {
+			if (gMarquee) { gMarquee.rects = null; }
+			DOMManager.scheduleRender();
+		}, { passive: true });
 		window.addEventListener("scroll", hideContextMenu, true);
 		window.addEventListener("blur", () => {
 			if (gMarquee) { EventListener.onMarqueeUp(); }
@@ -918,6 +1432,8 @@ class EventListener {
 		});
 		window.addEventListener("resize", () => {
 			if (gMarquee) { gMarquee.rects = null; }
+			gGroupLayoutCache = null;
+			DOMManager.scheduleRender();
 		});
 
 		EventListener.observeImages(content);
@@ -945,27 +1461,6 @@ class EventListener {
 
 	/* ------------------------------ selection ------------------------------ */
 
-	/** Visible items in DOM order; collapsed recursive groups are excluded. */
-	static getVisibleItemElements() {
-		const elements = [];
-		if (gViewMode === "recursive") {
-			for (const groupId of Object.keys(gGroups)) {
-				if (gCollapsedGroups.has(groupId)) { continue; }
-				for (const element of gGroups[groupId].grid.children) {
-					elements.push(element);
-				}
-			}
-			return elements;
-		}
-		for (const entry of Object.values(gFolders)) { elements.push(entry.element); }
-		for (const entry of Object.values(gImages)) { elements.push(entry.element); }
-		return elements;
-	}
-
-	static getItemOrder() {
-		return EventListener.getVisibleItemElements().map(element => element.dataset.id);
-	}
-
 	static onContentClick(event) {
 		if (Date.now() < gSuppressClickUntil) {
 			gSuppressClickUntil = 0;
@@ -985,7 +1480,7 @@ class EventListener {
 		const additive = event.ctrlKey || event.metaKey;
 
 		if (event.shiftKey && gAnchorId) {
-			const order = EventListener.getItemOrder();
+			const order = DOMManager.getItemOrder();
 			const anchorIndex = order.indexOf(gAnchorId);
 			const targetIndex = order.indexOf(itemId);
 			if (anchorIndex >= 0 && targetIndex >= 0) {
@@ -1022,17 +1517,38 @@ class EventListener {
 		const collapsed = !gCollapsedGroups.has(groupId);
 		if (collapsed) { gCollapsedGroups.add(groupId); }
 		else { gCollapsedGroups.delete(groupId); }
-		section.classList.toggle("collapsed", collapsed);
-		DOMManager.setBarCollapsed(bar, collapsed);
+		gCollapseVersion++;
+		gGroupLayoutCache = null;
+		gModelOrderCache = null;
+		DOMManager.renderView();
 		if (gMarquee) { gMarquee.rects = null; }
 	}
 
 	static setAllGroupsCollapsed(collapsed) {
-		for (const [groupId, entry] of Object.entries(gGroups)) {
-			if (collapsed) { gCollapsedGroups.add(groupId); }
-			else { gCollapsedGroups.delete(groupId); }
-			entry.section.classList.toggle("collapsed", collapsed);
-			DOMManager.setBarCollapsed(entry.bar, collapsed);
+		if (!gView || gView.viewMode !== "recursive") { return; }
+		// Clicking Expand All when everything is already expanded must not
+		// re-anchor (that used to snap the viewport to the current group header).
+		let changed = false;
+		for (const group of gView.groups) {
+			if (gCollapsedGroups.has(group.id) !== collapsed) {
+				changed = true;
+				break;
+			}
+		}
+		if (!changed) { return; }
+		const anchor = DOMManager.captureAnchor();
+		for (const group of gView.groups) {
+			if (collapsed) { gCollapsedGroups.add(group.id); }
+			else { gCollapsedGroups.delete(group.id); }
+		}
+		gCollapseVersion++;
+		gGroupLayoutCache = null;
+		gModelOrderCache = null;
+		DOMManager.renderView();
+		// Keep the group at the top of the viewport in place.
+		if (anchor) {
+			DOMManager.restoreAnchor(anchor);
+			DOMManager.renderView();
 		}
 		if (gMarquee) { gMarquee.rects = null; }
 	}
@@ -1077,6 +1593,9 @@ class EventListener {
 			lastY: event.clientY,
 			additive,
 			initial: additive ? new Set(gSelection) : new Set(),
+			// Items selected in an earlier frame; virtualization drops their
+			// rects once they scroll out, so remember them here.
+			confirmed: new Set(),
 			moved: false,
 			element,
 			scrollTimer: undefined,
@@ -1110,15 +1629,17 @@ class EventListener {
 		}
 		if (delta === 0) { return; }
 		window.scrollBy(0, delta);
+		// Mount the newly visible window before measuring selection hits.
+		DOMManager.renderView();
 		EventListener.updateMarquee();
 	}
 
-	/** Measure item rectangles once in document coordinates, then reuse them. */
+	/** Measure mounted item rectangles in document coordinates, then reuse them. */
 	static measureItemRects() {
 		const scrollX = window.scrollX;
 		const scrollY = window.scrollY;
 		const rects = [];
-		for (const element of EventListener.getVisibleItemElements()) {
+		for (const element of DOMManager.getVisibleItemElements()) {
 			const rect = element.getBoundingClientRect();
 			if (rect.width === 0 && rect.height === 0) { continue; }
 			rects.push({
@@ -1154,13 +1675,25 @@ class EventListener {
 		const y1 = clientY1 + scrollY;
 		const y2 = clientY2 + scrollY;
 
-		const selection = new Set(gMarquee.initial);
+		const measured = new Set();
+		const hits = new Set();
 		for (const rect of gMarquee.rects) {
+			measured.add(rect.id);
 			if (rect.right >= x1 && rect.left <= x2
 				&& rect.bottom >= y1 && rect.top <= y2) {
-				selection.add(rect.id);
+				hits.add(rect.id);
 			}
 		}
+		// Items hit in an earlier frame but no longer mounted (scrolled out by
+		// edge auto-scroll) keep their hit result; mounted items use the fresh
+		// geometry above so shrinking the rectangle can deselect.
+		const nextConfirmed = new Set(hits);
+		for (const id of gMarquee.confirmed) {
+			if (!measured.has(id)) { nextConfirmed.add(id); }
+		}
+		gMarquee.confirmed = nextConfirmed;
+		const selection = new Set(gMarquee.initial);
+		for (const id of nextConfirmed) { selection.add(id); }
 		DOMManager.setSelection(selection);
 	}
 
@@ -1183,7 +1716,7 @@ class EventListener {
 	}
 
 	static selectAll() {
-		DOMManager.setSelection(new Set(EventListener.getItemOrder()));
+		DOMManager.setSelection(new Set(DOMManager.getItemOrder()));
 		gAnchorId = null;
 	}
 
@@ -1339,6 +1872,51 @@ class EventListener {
 		return lines.join("\n");
 	}
 
+	/* ------------------------------ search ------------------------------ */
+
+	static onSearchInput() {
+		if (gSearchTimer) { clearTimeout(gSearchTimer); }
+		if (gSearchComposing) {
+			gSearchTimer = null;
+			return;
+		}
+		gSearchTimer = setTimeout(() => {
+			gSearchTimer = null;
+			const input = document.querySelector(".toolbar .search-input");
+			if (!input) { return; }
+			vscode.postMessage({ command: "POST.gallery.setSearch", query: input.value });
+		}, 180);
+	}
+
+	static onSearchKeyDown(event) {
+		// Enter confirming an IME candidate also fires keydown.
+		if (event.isComposing || event.keyCode === 229) { return; }
+		if (event.key === "Escape") {
+			event.preventDefault();
+			event.stopPropagation();
+			const input = event.target;
+			if (!input || typeof input.value !== "string") { return; }
+			const hadValue = input.value.length > 0;
+			input.value = "";
+			DOMManager.commitSearch();
+			if (!hadValue) { input.blur(); }
+			return;
+		}
+		if (event.key === "Enter") {
+			event.preventDefault();
+			event.stopPropagation();
+			DOMManager.commitSearch();
+			if (event.target && event.target.blur) { event.target.blur(); }
+		}
+	}
+
+	static focusSearch() {
+		const input = document.querySelector(".toolbar .search-input");
+		if (!input) { return; }
+		input.focus();
+		input.select();
+	}
+
 	/* ------------------------------ toolbar actions ------------------------------ */
 
 	static onDropdownChange() {
@@ -1479,6 +2057,15 @@ class EventListener {
 
 	static onKeyDown(event) {
 		const target = event.target;
+		const inEditable = target && target.closest
+			&& target.closest("input, textarea, .current-path, [contenteditable='true']");
+		if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "f") {
+			// Never discard an in-progress path edit by stealing focus.
+			if (inEditable) { return; }
+			event.preventDefault();
+			EventListener.focusSearch();
+			return;
+		}
 		if (target && target.closest
 			&& target.closest("button, a, input, select, textarea, .current-path, [contenteditable='true']")) {
 			return;
@@ -1514,9 +2101,9 @@ class EventListener {
 		if (event.key === "Enter" && gSelection.size === 1) {
 			event.preventDefault();
 			const itemId = [...gSelection][0];
-			if (gFolders[itemId]) {
+			if (gFolderSet.has(itemId)) {
 				EventListener.navigate(itemId);
-			} else if (gImages[itemId]) {
+			} else if (gImageSet.has(itemId)) {
 				EventListener.openImageViewer(itemId);
 			}
 		}

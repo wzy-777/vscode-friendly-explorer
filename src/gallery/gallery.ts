@@ -86,6 +86,11 @@ type TWatcherChangeType = "create" | "delete" | "change";
 const STAT_CONCURRENCY = 32;
 /** How many stat results are grouped into one metadata message to the webview. */
 const STAT_BATCH_SIZE = 200;
+/** Visible items are statted in small groups so the viewport fills first. */
+const VISIBLE_STAT_CONCURRENCY = 16;
+const VISIBLE_STAT_BATCH_SIZE = 64;
+/** Upper bound on item HTML generated for one request (webview windows are much smaller). */
+const ITEM_PAGE_LIMIT = 1000;
 /** How many delete/rename requests run in parallel. Removes one RPC round-trip per item. */
 const FILE_OPERATION_CONCURRENCY = 8;
 /** How long watcher events caused by our own delete/rename are ignored (ms). */
@@ -112,8 +117,27 @@ class GalleryWebview {
 	private scanCancellation: vscode.CancellationTokenSource | undefined;
 	private changedUris = new Set<string>();
 	private knownMtimes = new Map<string, number>();
-	private statsGeneration = -1;
 	private contentPosted = false;
+	/** Incremented for every view message (sort, search, refresh); stale page responses are dropped. */
+	private viewRevision = 0;
+	private searchQuery = "";
+	/** Visible items of the current view, rebuilt whenever the view is posted. */
+	private itemById = new Map<string, TImage | TSubfolder>();
+	private groupById = new Map<string, {
+		group: TImageGroup,
+		label: string,
+		images: TImage[],
+	}>();
+	private visibleFolderIds: string[] = [];
+	private visibleImageIds: string[] = [];
+	private visibleGroups: Array<{ id: string, label: string, imageIds: string[] }> = [];
+	private viewCounts = { folders: 0, files: 0, totalFolders: 0, totalFiles: 0 };
+	/** Items whose metadata is already being fetched, tagged with their generation. */
+	private pendingStatIds = new Map<string, number>();
+	/** Tracks the one full-stat pass allowed per generation (used only by size/date sorting). */
+	private statsRun: { generation: number, done: boolean } | undefined;
+	private statsPreviousMtimes = new Map<string, number>();
+	private statsChangedUris = new Set<string>();
 	private htmlProvider: HTMLProvider | undefined;
 	/** Directories the webview may load resources from; grows when navigating outside them. */
 	private resourceRoots: vscode.Uri[] = [];
@@ -251,7 +275,8 @@ class GalleryWebview {
 
 	/**
 	 * Fast first phase: one readDirectory call, no per-entry stat. Metadata is
-	 * streamed later by startStats().
+	 * streamed later by statVisibleItems() (and startStatsAll() for size/date
+	 * sorting).
 	 */
 	private async loadInitialContents(startTime: number) {
 		const generation = ++this.contentGeneration;
@@ -261,6 +286,9 @@ class GalleryWebview {
 
 			this.contents = this.sortFolder(folder);
 			this.contentsGeneration = generation;
+			this.statsPreviousMtimes = new Map();
+			this.statsChangedUris = new Set();
+			this.pendingStatIds.clear();
 
 			// Size statistics are reported by gallery.statsLoaded once the
 			// background stat pass finishes; they are unknown here by design.
@@ -321,18 +349,44 @@ class GalleryWebview {
 					'valueName': this.customSorter.valueName,
 					'ascending': this.customSorter.ascending.toString(),
 				});
-				// Send only the new order: the webview reuses the elements it
-				// already has instead of receiving all item HTML again.
-				this.postOrder(webview);
+				// The webview keeps an id-only model and renders a window of it;
+				// sorting only changes the model, never a full DOM reorder.
+				// If a rescan is in flight, postView() returns false: the new
+				// listing will be sorted by the sorter settings we just updated,
+				// and its own commit starts the stat pass. Starting one now would
+				// stat the stale contents and block the new generation forever.
+				if (this.postView(webview)) {
+					this.startStatsIfNeeded(webview, this.contentGeneration);
+				}
 				break;
 			}
 
-			case "POST.gallery.requestContentDOMs": {
+			case "POST.gallery.requestView": {
 				await this.contentsReady;
 				if (this.disposed) { return; }
-				if (!this.postContent(webview)) { return; }
-				this.startStats(webview, this.contentGeneration);
+				if (!this.postView(webview)) { return; }
+				this.startStatsIfNeeded(webview, this.contentGeneration);
 				this.sendContentTelemetry(telemetryPrefix);
+				break;
+			}
+
+			case "POST.gallery.requestItems": {
+				await this.contentsReady;
+				if (this.disposed) { return; }
+				this.postItems(webview, message);
+				break;
+			}
+
+			case "POST.gallery.setSearch": {
+				const query = typeof message.query === "string" ? message.query : "";
+				if (query === this.searchQuery) { break; }
+				this.searchQuery = query;
+				reporter.sendTelemetryEvent(`${telemetryPrefix}.search`, {
+					'hasQuery': (query.length > 0).toString(),
+				});
+				await this.contentsReady;
+				if (this.disposed) { return; }
+				this.postView(webview);
 				break;
 			}
 
@@ -356,8 +410,8 @@ class GalleryWebview {
 					&& (nextMode === "grid" || nextMode === "list")) {
 					// grid <-> list share the same data; just re-render.
 					// If the first response has not gone out yet, the pending
-					// requestContentDOMs will render in the new mode.
-					if (this.contentPosted) { this.postContent(webview); }
+					// requestView will render in the new mode.
+					if (this.contentPosted) { this.postView(webview); }
 				}
 				break;
 			}
@@ -494,30 +548,20 @@ class GalleryWebview {
 	}
 
 	/**
-	 * Post the current listing (names/ids only for the first response). Returns
-	 * false when the data no longer matches the active generation.
+	 * Post the lightweight view model: ids only, plus counts and the current
+	 * search query. The webview renders a window of it and requests item HTML
+	 * on demand, so neither side ever builds markup for the whole listing.
 	 */
-	private postContent(webview: vscode.Webview, pathRequestId?: number) {
+	private postView(webview: vscode.Webview, pathRequestId?: number) {
 		if (this.disposed || !this.contents) { return false; }
 		if (this.contentsGeneration !== this.contentGeneration) { return false; }
-		if (this.viewMode === "recursive") {
-			this.postRecursiveContent(webview, pathRequestId);
-			this.contentPosted = true;
-			return true;
-		}
-
-		const provider = this.getProvider(webview);
-		const folders = Object.fromEntries(this.contents.subfolders.map(folder => [folder.id, {
-			html: provider.folderItemHTML(folder, this.viewMode),
-		}]));
-		const images = Object.fromEntries(this.contents.images.map(image => [image.id, {
-			html: provider.imageItemHTML(image, this.viewMode),
-		}]));
-
+		this.rebuildView();
+		const revision = ++this.viewRevision;
 		webview.postMessage({
-			command: "POST.gallery.responseContentDOMs",
+			command: "POST.gallery.responseView",
 			content: JSON.stringify({
 				generation: this.contentGeneration,
+				revision,
 				root: {
 					name: this.contents.name,
 					path: this.contents.path,
@@ -529,78 +573,140 @@ class GalleryWebview {
 					valueName: this.customSorter.valueName,
 					ascending: this.customSorter.ascending,
 				},
+				query: this.searchQuery,
 				pathRequestId,
-				folders,
-				images,
+				folders: this.visibleFolderIds,
+				images: this.visibleImageIds,
+				groups: this.visibleGroups,
+				counts: this.viewCounts,
 			}),
 		});
 		this.contentPosted = true;
 		return true;
 	}
 
-	private postRecursiveContent(webview: vscode.Webview, pathRequestId?: number) {
-		if (!this.contents) { return; }
-		const provider = this.getProvider(webview);
-		const groups = Object.fromEntries(this.recursiveGroups.map(group => {
-			const label = utils.getRelativeFolderLabel(this.rootUri, group.uri);
-			return [group.id, {
-				barHtml: provider.folderBarHTML(group, label),
-				label,
-				images: Object.fromEntries(group.images.map(image => [image.id, {
-					html: provider.imageItemHTML(image, "grid"),
-				}])),
-			}];
-		}));
+	/**
+	 * Rebuild the visible id lists for the current mode and search query.
+	 * Item objects are only kept for visible entries; page requests resolve
+	 * ids against these maps.
+	 */
+	private rebuildView() {
+		this.itemById.clear();
+		this.groupById.clear();
+		this.visibleFolderIds = [];
+		this.visibleImageIds = [];
+		this.visibleGroups = [];
+		const query = this.searchQuery.trim().toLowerCase();
+		const matches = (name: string) => query.length === 0 || name.toLowerCase().includes(query);
 
-		webview.postMessage({
-			command: "POST.gallery.responseContentDOMs",
-			content: JSON.stringify({
-				generation: this.contentGeneration,
-				root: {
-					name: this.contents.name,
-					path: this.contents.path,
-					displayPath: utils.getDisplayPath(this.rootUri),
-					canGoUp: this.canNavigateUp(),
-				},
-				viewMode: this.viewMode,
-				sort: {
-					valueName: this.customSorter.valueName,
-					ascending: this.customSorter.ascending,
-				},
-				pathRequestId,
-				folders: {},
-				images: {},
-				groups,
-			}),
-		});
-	}
-
-	/** Send the current sort order; the webview reorders its existing elements. */
-	private postOrder(webview: vscode.Webview) {
-		if (this.disposed) { return; }
 		if (this.viewMode === "recursive") {
-			webview.postMessage({
-				command: "POST.gallery.responseOrder",
-				generation: this.contentGeneration,
-				viewMode: this.viewMode,
-				folders: [],
-				images: [],
-				groups: this.recursiveGroups.map(group => ({
+			let visibleFiles = 0;
+			let totalFiles = 0;
+			for (const group of this.recursiveGroups) {
+				const label = utils.getRelativeFolderLabel(this.rootUri, group.uri);
+				totalFiles += group.images.length;
+				// A group whose label/path matches keeps all its files; otherwise
+				// only the files whose own name matches remain.
+				const labelMatches = matches(label) || matches(group.name);
+				const images = query.length === 0 || labelMatches
+					? group.images
+					: group.images.filter(image => matches(image.name));
+				if (images.length === 0) { continue; }
+				this.groupById.set(group.id, { group, label, images });
+				for (const image of images) { this.itemById.set(image.id, image); }
+				this.visibleGroups.push({
 					id: group.id,
-					images: group.images.map(image => image.id),
-				})),
-			});
+					label,
+					imageIds: images.map(image => image.id),
+				});
+				visibleFiles += images.length;
+			}
+			this.viewCounts = {
+				folders: this.visibleGroups.length,
+				files: visibleFiles,
+				totalFolders: this.recursiveGroups.length,
+				totalFiles,
+			};
 			return;
 		}
-		if (!this.contents) { return; }
+
+		const folders = this.contents?.subfolders ?? [];
+		const images = this.contents?.images ?? [];
+		const visibleFolders = query.length === 0
+			? folders : folders.filter(folder => matches(folder.name));
+		const visibleImages = query.length === 0
+			? images : images.filter(image => matches(image.name));
+		this.visibleFolderIds = visibleFolders.map(folder => folder.id);
+		this.visibleImageIds = visibleImages.map(image => image.id);
+		for (const folder of visibleFolders) { this.itemById.set(folder.id, folder); }
+		for (const image of visibleImages) { this.itemById.set(image.id, image); }
+		this.viewCounts = {
+			folders: visibleFolders.length,
+			files: visibleImages.length,
+			totalFolders: folders.length,
+			totalFiles: images.length,
+		};
+	}
+
+	/**
+	 * Generate HTML only for the ids the webview's current window needs.
+	 * Group ids (recursive view headers) are answered with bar HTML.
+	 */
+	private postItems(webview: vscode.Webview, message: Record<string, any>) {
+		if (this.disposed) { return; }
+		if (message.revision !== this.viewRevision) { return; }
+		if (typeof message.generation === "number" && message.generation !== this.contentGeneration) {
+			return;
+		}
+		const ids: string[] = Array.isArray(message.ids)
+			? message.ids.filter((id: unknown): id is string => typeof id === "string")
+			: [];
+		const requested = ids.slice(0, ITEM_PAGE_LIMIT);
+		const provider = this.getProvider(webview);
+		const items: Record<string, { html: string }> = {};
+		const groupBars: Record<string, { html: string }> = {};
+		const statTargets: utils.TStatTarget[] = [];
+
+		for (const id of requested) {
+			const group = this.groupById.get(id);
+			if (group) {
+				groupBars[id] = {
+					html: provider.folderBarHTML(
+						{ ...group.group, images: group.images },
+						group.label,
+					),
+				};
+				continue;
+			}
+			const item = this.itemById.get(id);
+			if (!item) { continue; }
+			if ("isImage" in item) {
+				items[id] = {
+					html: provider.imageItemHTML(
+						item,
+						this.viewMode === "recursive" ? "grid" : this.viewMode,
+					),
+				};
+				if (!item.statsLoaded) {
+					statTargets.push({ id: item.id, kind: "image", uri: item.uri });
+				}
+			} else {
+				items[id] = { html: provider.folderItemHTML(item, this.viewMode) };
+				if (!item.statsLoaded) {
+					statTargets.push({ id: item.id, kind: "folder", uri: item.uri });
+				}
+			}
+		}
+
 		webview.postMessage({
-			command: "POST.gallery.responseOrder",
+			command: "POST.gallery.responseItems",
 			generation: this.contentGeneration,
-			viewMode: this.viewMode,
-			folders: this.contents.subfolders.map(folder => folder.id),
-			images: this.contents.images.map(image => image.id),
-			groups: [],
+			revision: this.viewRevision,
+			requested,
+			items,
+			groupBars,
 		});
+		this.statVisibleItems(webview, statTargets, this.contentGeneration);
 	}
 
 	private async refresh(webview: vscode.Webview) {
@@ -616,6 +722,8 @@ class GalleryWebview {
 		}
 		this.refreshing = true;
 		const generation = ++this.contentGeneration;
+		// Visible-stat requests from the previous listing must not block the new one.
+		this.pendingStatIds.clear();
 		const rootUri = this.rootUri;
 		const recursive = this.viewMode === "recursive";
 		const token = this.beginScan();
@@ -632,21 +740,23 @@ class GalleryWebview {
 			|| rootUri.toString() !== this.rootUri.toString();
 		try {
 			const previousMtimes = this.getPreviousImageMtimes();
+			this.statsPreviousMtimes = previousMtimes;
+			this.statsChangedUris = changedSnapshot;
 			if (recursive) {
 				const groups = await utils.readRecursiveGroups(rootUri, token);
 				if (isStale()) { restoreChanged(); return; }
 				this.recursiveGroups = this.customSorter.sortRecursive(groups);
 				this.contentsGeneration = generation;
-				if (this.postContent(webview)) {
-					this.startStats(webview, generation, previousMtimes, changedSnapshot);
+				if (this.postView(webview)) {
+					this.startStatsIfNeeded(webview, generation);
 				}
 			} else {
 				const folder = await utils.readFolder(rootUri);
 				if (isStale()) { restoreChanged(); return; }
 				this.contents = this.sortFolder(folder);
 				this.contentsGeneration = generation;
-				if (this.postContent(webview)) {
-					this.startStats(webview, generation, previousMtimes, changedSnapshot);
+				if (this.postView(webview)) {
+					this.startStatsIfNeeded(webview, generation);
 				}
 			}
 		} catch (error) {
@@ -672,76 +782,52 @@ class GalleryWebview {
 	}
 
 	/**
-	 * Stat the active entries in the background and stream metadata in batches.
-	 * Stats do not block the panel or navigation; a newer generation cancels them.
+	 * A full stat pass is only needed when the active sort depends on it.
+	 * Normal browsing stats just the items that enter the viewport.
 	 */
-	private startStats(
-		webview: vscode.Webview,
-		generation: number,
-		previousMtimes?: Map<string, number>,
-		forceChangedUris?: Set<string>,
-	) {
+	private startStatsIfNeeded(webview: vscode.Webview, generation: number) {
+		if (!this.isStatDependentSort(this.customSorter.valueName)) { return; }
+		this.startStatsAll(webview, generation);
+	}
+
+	/**
+	 * Stat every active entry and stream metadata in batches. This is the
+	 * expensive path used only for size/date sorting, where a globally correct
+	 * order is impossible without all sizes or timestamps.
+	 */
+	private startStatsAll(webview: vscode.Webview, generation: number) {
 		if (this.disposed || generation !== this.contentGeneration) { return; }
-		if (this.statsGeneration === generation) { return; }
-		this.statsGeneration = generation;
+		// The listing for this generation must be committed; otherwise this pass
+		// would snapshot the previous generation's objects and poison statsRun.
+		if (this.contentsGeneration !== generation) { return; }
+		if (this.statsRun && this.statsRun.generation === generation) { return; }
 
 		const viewMode = this.viewMode;
 		const images = this.getActiveImages();
 		const folders = viewMode === "recursive" ? [] : (this.contents?.subfolders ?? []);
 		const imageById = new Map(images.map(image => [image.id, image]));
 		const folderById = new Map(folders.map(folder => [folder.id, folder]));
+		const startedAt = Date.now();
+		this.statsRun = { generation, done: false };
+
+		if (images.every(image => image.statsLoaded)
+			&& folders.every(folder => folder.statsLoaded)) {
+			this.statsRun = { generation, done: true };
+			this.finishStatsPass(webview, generation, viewMode, images, folders, startedAt);
+			return;
+		}
+
 		const targets: utils.TStatTarget[] = [
 			...images.map(image => ({ id: image.id, kind: "image" as const, uri: image.uri })),
 			...folders.map(folder => ({ id: folder.id, kind: "folder" as const, uri: folder.uri })),
 		];
 		const isCancelled = () => this.disposed || generation !== this.contentGeneration;
-		const wasChanged = (image: TImage) => (forceChangedUris !== undefined
-			&& forceChangedUris.size > 0
-			&& forceChangedUris.has(image.uri.toString()));
-		const startedAt = Date.now();
 
 		void utils.statAll(targets, (results, done) => {
 			if (isCancelled()) { return; }
-
-			const imageMetadata: Record<string, {
-				size: number, mtime: number, ctime: number, changed: boolean,
-			}> = {};
-			const folderMetadata: Record<string, { mtime: number, ctime: number }> = {};
-
-			for (const result of results) {
-				if (!result.stat) { continue; }
-				if (result.kind === "image") {
-					const image = imageById.get(result.id);
-					if (!image) { continue; }
-					// Known mtimes survive scans whose stat pass was interrupted,
-					// so an external edit is still detected on the next refresh.
-					const previousMtime = previousMtimes?.get(image.id)
-						?? this.knownMtimes.get(image.id);
-					image.size = result.stat.size;
-					image.mtime = result.stat.mtime;
-					image.ctime = result.stat.ctime;
-					image.statsLoaded = true;
-					this.knownMtimes.set(image.id, image.mtime);
-					imageMetadata[image.id] = {
-						size: image.size,
-						mtime: image.mtime,
-						ctime: image.ctime,
-						changed: wasChanged(image)
-							|| (previousMtime !== undefined && previousMtime !== image.mtime),
-					};
-				} else {
-					const folder = folderById.get(result.id);
-					if (!folder) { continue; }
-					folder.mtime = result.stat.mtime;
-					folder.ctime = result.stat.ctime;
-					folder.statsLoaded = true;
-					folderMetadata[folder.id] = {
-						mtime: folder.mtime,
-						ctime: folder.ctime,
-					};
-				}
-			}
-
+			const { imageMetadata, folderMetadata } = this.updateMetadata(
+				results, imageById, folderById,
+			);
 			webview.postMessage({
 				command: "POST.gallery.responseMetadata",
 				generation,
@@ -750,34 +836,149 @@ class GalleryWebview {
 				done,
 			});
 			if (!done) { return; }
-
-			// Size/time sorts depend on the metadata that just finished loading.
-			if (this.isStatDependentSort(this.customSorter.valueName)) {
-				if (viewMode === "recursive") {
-					this.recursiveGroups = this.customSorter.sortRecursive(this.recursiveGroups);
-				} else if (this.contents) {
-					this.contents = this.sortFolder(this.contents);
-				}
-				this.postOrder(webview);
-			}
-
-			const counts = countFiles(images);
-			const imageSizeStat = utils.getImageSizeStat(
-				images.filter(image => image.statsLoaded && image.isImage)
-			);
-			reporter.sendTelemetryEvent("gallery.statsLoaded", { "viewMode": viewMode }, {
-				"duration": Date.now() - startedAt,
-				"folderCount": folders.length,
-				"imageCount": counts.imageCount,
-				"fileCount": counts.fileCount,
-				"imageSizeMean": imageSizeStat.mean,
-				"imageSizeStd": imageSizeStat.std,
-			});
+			this.statsRun = { generation, done: true };
+			this.finishStatsPass(webview, generation, viewMode, images, folders, startedAt);
 		}, {
 			concurrency: STAT_CONCURRENCY,
 			batchSize: STAT_BATCH_SIZE,
 			isCancelled,
 		}).catch(error => this.showError(error));
+	}
+
+	private finishStatsPass(
+		webview: vscode.Webview,
+		generation: number,
+		viewMode: TViewMode,
+		images: TImage[],
+		folders: TSubfolder[],
+		startedAt: number,
+	) {
+		if (this.disposed || generation !== this.contentGeneration) { return; }
+
+		// Size/time sorts depend on the metadata that just finished loading.
+		if (this.isStatDependentSort(this.customSorter.valueName)) {
+			if (viewMode === "recursive") {
+				this.recursiveGroups = this.customSorter.sortRecursive(this.recursiveGroups);
+			} else if (this.contents) {
+				this.contents = this.sortFolder(this.contents);
+			}
+			this.postView(webview);
+		}
+
+		const counts = countFiles(images);
+		const imageSizeStat = utils.getImageSizeStat(
+			images.filter(image => image.statsLoaded && image.isImage)
+		);
+		reporter.sendTelemetryEvent("gallery.statsLoaded", { "viewMode": viewMode }, {
+			"duration": Date.now() - startedAt,
+			"folderCount": folders.length,
+			"imageCount": counts.imageCount,
+			"fileCount": counts.fileCount,
+			"imageSizeMean": imageSizeStat.mean,
+			"imageSizeStd": imageSizeStat.std,
+		});
+	}
+
+	/**
+	 * Stat only the items the webview is about to render (plus a little
+	 * look-ahead). Results are applied in place and streamed back so list
+	 * columns and tooltips fill in as the user scrolls.
+	 */
+	private statVisibleItems(
+		webview: vscode.Webview,
+		targets: utils.TStatTarget[],
+		generation: number,
+	) {
+		if (this.disposed || generation !== this.contentGeneration) { return; }
+		if (this.contentsGeneration !== generation) { return; }
+		// A full pass already covers everything for this generation.
+		if (this.statsRun && this.statsRun.generation === generation) { return; }
+		const fresh = targets.filter(target => this.pendingStatIds.get(target.id) !== generation);
+		if (fresh.length === 0) { return; }
+		for (const target of fresh) { this.pendingStatIds.set(target.id, generation); }
+
+		const imageById = new Map<string, TImage>();
+		const folderById = new Map<string, TSubfolder>();
+		for (const target of fresh) {
+			const item = this.itemById.get(target.id);
+			if (!item) { continue; }
+			if ("isImage" in item) { imageById.set(item.id, item); }
+			else { folderById.set(item.id, item); }
+		}
+
+		const isCancelled = () => this.disposed || generation !== this.contentGeneration;
+		void utils.statAll(fresh, (results, done) => {
+			const clearPending = () => {
+				for (const target of fresh) {
+					if (this.pendingStatIds.get(target.id) === generation) {
+						this.pendingStatIds.delete(target.id);
+					}
+				}
+			};
+			if (isCancelled()) { clearPending(); return; }
+			const { imageMetadata, folderMetadata } = this.updateMetadata(
+				results, imageById, folderById,
+			);
+			webview.postMessage({
+				command: "POST.gallery.responseMetadata",
+				generation,
+				images: imageMetadata,
+				folders: folderMetadata,
+				done,
+			});
+			if (done) { clearPending(); }
+		}, {
+			concurrency: VISIBLE_STAT_CONCURRENCY,
+			batchSize: VISIBLE_STAT_BATCH_SIZE,
+			isCancelled,
+		}).catch(error => this.showError(error));
+	}
+
+	/** Apply stat results to the item objects and build the metadata payload. */
+	private updateMetadata(
+		results: utils.TStatResult[],
+		imageById: Map<string, TImage>,
+		folderById: Map<string, TSubfolder>,
+	) {
+		const imageMetadata: Record<string, {
+			size: number, mtime: number, ctime: number, changed: boolean,
+		}> = {};
+		const folderMetadata: Record<string, { mtime: number, ctime: number }> = {};
+
+		for (const result of results) {
+			if (!result.stat) { continue; }
+			if (result.kind === "image") {
+				const image = imageById.get(result.id);
+				if (!image) { continue; }
+				// Known mtimes survive scans whose stat pass was interrupted,
+				// so an external edit is still detected on the next refresh.
+				const previousMtime = this.statsPreviousMtimes.get(image.id)
+					?? this.knownMtimes.get(image.id);
+				image.size = result.stat.size;
+				image.mtime = result.stat.mtime;
+				image.ctime = result.stat.ctime;
+				image.statsLoaded = true;
+				this.knownMtimes.set(image.id, image.mtime);
+				imageMetadata[image.id] = {
+					size: image.size,
+					mtime: image.mtime,
+					ctime: image.ctime,
+					changed: this.statsChangedUris.has(image.uri.toString())
+						|| (previousMtime !== undefined && previousMtime !== image.mtime),
+				};
+			} else {
+				const folder = folderById.get(result.id);
+				if (!folder) { continue; }
+				folder.mtime = result.stat.mtime;
+				folder.ctime = result.stat.ctime;
+				folder.statsLoaded = true;
+				folderMetadata[folder.id] = {
+					mtime: folder.mtime,
+					ctime: folder.ctime,
+				};
+			}
+		}
+		return { imageMetadata, folderMetadata };
 	}
 
 	private async navigateTo(
@@ -838,11 +1039,16 @@ class GalleryWebview {
 			this.recursiveGroups = this.customSorter.sortRecursive(groups);
 		}
 		this.contentsGeneration = generation;
+		// Search is per-folder; browsing elsewhere starts from the full listing.
+		this.searchQuery = "";
+		this.statsPreviousMtimes = previousMtimes;
+		this.statsChangedUris = changedSnapshot;
+		this.pendingStatIds.clear();
 		this.panel.title = this.title();
-		if (this.postContent(webview, pathRequestId)) {
+		if (this.postView(webview, pathRequestId)) {
 			// Pending change events may belong to the new subtree; pass them
 			// through so their thumbnails are refreshed instead of discarded.
-			this.startStats(webview, generation, previousMtimes, changedSnapshot);
+			this.startStatsIfNeeded(webview, generation);
 		} else {
 			this.finishPathRequest(webview, pathRequestId);
 		}
@@ -1324,7 +1530,7 @@ class GalleryWebview {
 			this.contents = utils.createFolderStub(this.rootUri);
 		}
 		this.contentsGeneration = generation;
-		this.postContent(webview);
+		this.postView(webview);
 	}
 
 	/** Settle a pending go-to-path request when its navigation is superseded/failed. */
@@ -1356,6 +1562,9 @@ class GalleryWebview {
 		this.disposed = true;
 		this.changedUris.clear();
 		this.knownMtimes.clear();
+		this.pendingStatIds.clear();
+		this.itemById.clear();
+		this.groupById.clear();
 		this.expectedWatcherUris.clear();
 		this.expectedWatcherFolders = [];
 		this.clearScheduledRefresh();

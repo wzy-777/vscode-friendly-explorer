@@ -126,6 +126,49 @@ img {
 	display: none;
 }
 
+/* ------------------------------- search box ------------------------------- */
+
+.search-box {
+	display: flex;
+	align-items: center;
+	gap: 6px;
+	flex: 0 1 240px;
+	min-width: 120px;
+	margin-left: 8px;
+}
+
+.search-input {
+	width: 100%;
+	min-width: 0;
+	padding: 4px 8px;
+	border: 1px solid var(--vscode-input-border, rgba(255, 255, 255, 0.15));
+	border-radius: 4px;
+	background-color: var(--vscode-input-background, #3c3c3c);
+	color: var(--vscode-input-foreground, #cccccc);
+	font-family: inherit;
+	font-size: 13px;
+}
+
+.search-input::placeholder {
+	color: var(--vscode-input-placeholderForeground, rgba(255, 255, 255, 0.45));
+}
+
+.search-input:focus {
+	outline: 1px solid var(--vscode-focusBorder, #007fd4);
+	outline-offset: -1px;
+}
+
+.search-count {
+	flex: 0 0 auto;
+	font-size: 12px;
+	white-space: nowrap;
+	opacity: 0.75;
+}
+
+.search-count[hidden] {
+	display: none;
+}
+
 .toolbar-spacer {
 	flex: 1;
 }
@@ -289,6 +332,24 @@ select option {
 	contain: layout style;
 }
 
+/* windowed rendering: a card whose HTML has not arrived yet */
+.virtual-placeholder {
+	background-color: var(--vscode-editorWidget-background, rgba(255, 255, 255, 0.04));
+	opacity: 0.55;
+}
+
+.list-view .virtual-placeholder {
+	min-height: var(--fexp-row-height);
+}
+
+/* windowed rendering: a recursive group whose header HTML has not arrived yet */
+.virtual-placeholder-bar {
+	width: 100%;
+	height: 34px;
+	border: 0;
+	background-color: var(--vscode-sideBarSectionHeader-background, hsl(0, 0%, 20%));
+}
+
 .gallery-item.selected {
 	background-color: var(--vscode-list-activeSelectionBackground, rgba(0, 127, 212, 0.18));
 	outline: 2px solid var(--vscode-focusBorder, #007fd4);
@@ -334,7 +395,9 @@ select option {
 	display: flex;
 	align-items: center;
 	width: 100%;
-	padding: 9px 12px;
+	/* Fixed height is part of the virtual-scroll layout math (GROUP_BAR_HEIGHT). */
+	height: 34px;
+	padding: 0 12px;
 	border: 0;
 	background-color: var(--vscode-sideBarSectionHeader-background, hsl(0, 0%, 20%));
 	color: var(--vscode-sideBarSectionHeader-foreground, #ffffff);
@@ -639,6 +702,11 @@ body.vscode-light .list-file-icon {
 	.sort-options > span {
 		display: none;
 	}
+
+	.search-box {
+		flex-basis: 170px;
+		min-width: 90px;
+	}
 }
 
 @media (max-width: 760px) {
@@ -657,5 +725,9 @@ body.vscode-light .list-file-icon {
 		flex-basis: 160px;
 		min-width: 110px;
 		max-width: 35%;
+	}
+
+	.search-count {
+		display: none;
 	}
 }
