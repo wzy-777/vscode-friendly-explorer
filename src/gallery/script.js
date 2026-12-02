@@ -115,27 +115,65 @@ function showContextMenu(x, y, items) {
 	if (first) { first.focus(); }
 }
 
+/** Refresh the metadata tooltip if the card is hovered while its image settles. */
+function refreshTooltip(image) {
+	const card = image.closest(".tooltip");
+	if (!card || !card.matches(":hover")) { return; }
+	const text = card.querySelector(".tooltip-text");
+	if (!text || !card.dataset.meta) { return; }
+	text.textContent = EventListener.formatMetadata(
+		card.dataset.meta,
+		image,
+		card.dataset.name || "",
+		card.dataset.kind === "image",
+	);
+}
+
 const imageObserver = new IntersectionObserver(
 	(entries, observer) => {
 		entries.forEach(entry => {
 			if (!entry.isIntersecting) { return; }
 			const image = entry.target;
 			observer.unobserve(image);
-			if (image.dataset.src) {
+			const realSrc = image.dataset.src;
+			if (realSrc) {
+				// Keep the placeholder URL so a failed real image can fall back
+				// to it instead of showing the browser's broken-image icon.
+				if (!image.dataset.placeholder) {
+					image.dataset.placeholder = image.getAttribute("src") || "";
+				}
 				// Remember that a request has started: reloadImage must restart
 				// it if a changed:true metadata batch arrives mid-load.
 				image.dataset.loading = "1";
-				image.src = image.dataset.src;
+				image.dataset.real = "1";
+				image.src = realSrc;
 			}
 			image.onload = () => {
 				delete image.dataset.loading;
+				// Only the real image's dimensions are meaningful here; the
+				// 150x150 placeholder must not leak into the metadata tooltip.
+				if (image.dataset.real === "1") {
+					image.dataset.naturalSize = `${image.naturalWidth} x ${image.naturalHeight}`;
+					delete image.dataset.failed;
+				}
 				image.classList.remove("unloaded");
 				image.classList.add("loaded");
+				refreshTooltip(image);
 			};
 			image.onerror = () => {
 				delete image.dataset.loading;
+				delete image.dataset.naturalSize;
+				// Fall back to the placeholder once. data-src is kept so a
+				// later changed:true batch can retry the real image.
+				if (!image.dataset.failed && image.dataset.real === "1"
+					&& image.dataset.placeholder) {
+					image.dataset.failed = "1";
+					delete image.dataset.real;
+					image.src = image.dataset.placeholder;
+				}
 				image.classList.remove("unloaded");
 				image.classList.add("loaded");
+				refreshTooltip(image);
 			};
 		});
 	},
@@ -533,9 +571,14 @@ class DOMManager {
 		const separator = base.includes("?") ? "&" : "?";
 		const next = `${base}${separator}cache=${Date.now()}`;
 		image.dataset.src = next;
+		// The file may have changed; do not show stale dimensions or keep the
+		// previous failure state while the new request is in flight.
+		delete image.dataset.naturalSize;
+		delete image.dataset.failed;
 		// Restart the load when it already started (class stays "unloaded"
 		// until onload fires) so an in-flight stale request is discarded.
 		if (image.dataset.loading === "1" || !image.classList.contains("unloaded")) {
+			image.dataset.real = "1";
 			image.src = next;
 		}
 	}
@@ -1252,6 +1295,12 @@ class EventListener {
 		// shows the complete file name.
 		const lines = name ? [name, ""] : [];
 		const typeLine = `Type: ${data.ext || "—"}`;
+		// Read the dimensions cached by the image observer instead of
+		// naturalWidth/naturalHeight: while the thumbnail is still loading (or
+		// has failed) those report the placeholder's 150x150 / 0x0 size.
+		const naturalSize = isImage && image && image.dataset
+			? image.dataset.naturalSize || ""
+			: "";
 
 		let sizeString;
 		if (!data.size || data.size <= 0) {
@@ -1265,8 +1314,8 @@ class EventListener {
 		// Metadata streams in after the first paint; do not show bogus
 		// "0 bytes / 1970" values before the first stat batch arrives.
 		if (!data.size && !data.mtime && !data.ctime) {
-			if (isImage && image) {
-				lines.push(`Dimensions: ${image.naturalWidth} x ${image.naturalHeight}`);
+			if (naturalSize) {
+				lines.push(`Dimensions: ${naturalSize}`);
 			}
 			lines.push(typeLine);
 			return lines.join("\n");
@@ -1283,8 +1332,8 @@ class EventListener {
 		const modified = new Date(data.mtime).toLocaleString("en-US", dateOptions);
 		const created = new Date(data.ctime).toLocaleString("en-US", dateOptions);
 
-		if (isImage && image) {
-			lines.push(`Dimensions: ${image.naturalWidth} x ${image.naturalHeight}`);
+		if (naturalSize) {
+			lines.push(`Dimensions: ${naturalSize}`);
 		}
 		lines.push(typeLine, `Size: ${sizeString}`, `Modified: ${modified}`, `Created: ${created}`);
 		return lines.join("\n");

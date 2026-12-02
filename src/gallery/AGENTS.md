@@ -53,6 +53,7 @@
 - recursive：`.folder-group`、`.folder-bar` 与组内文件都按 ID 复用；bar 只原地更新 `label`、计数、折叠状态与箭头，不重新解析；折叠状态保存在 `gCollapsedGroups`，切回 recursive 或排序/刷新后保留，换目录时清空。
 - `responseOrder` 直接重排已有节点；`responseMetadata` 原地更新元数据/列表列/缩略图 cache-buster，不重建元素。
 - 移除元素前会对其中未加载的 `img[data-src]` 执行 `unobserve`，避免 IntersectionObserver 累积分离节点。
+- 缩略图真实图片加载失败时回退到 `data-placeholder`（初始占位图），保留 `data-src` 以便后续 `changed` 元数据重试；tooltip 的 `Dimensions` 只读取真实图片 `onload` 时缓存的 `data-natural-size`，未加载/失败时不显示，避免把占位图的 150×150（或失败时的 0×0）当成原图尺寸；悬停期间图片加载完成或失败会就地刷新提示。
 - 按排序后的顺序插入，保留懒加载状态与滚动。
 - 选择集按 ID 保留，刷新后自动剔除已消失的条目；选择更新采用新旧集合差量，而非每次全量 toggle。
 - 框选在开始时按文档坐标缓存所有条目矩形，mousemove 只做纯算术判断；内容/排序/折叠/窗口大小变化时失效缓存。`generation` 不匹配的 metadata/order 消息会被忽略。
