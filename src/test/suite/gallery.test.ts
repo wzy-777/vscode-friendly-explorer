@@ -2,6 +2,7 @@ import vscode from 'vscode';
 import { assert } from 'chai';
 
 import CustomSorter from '../../gallery/sorter';
+import { relativeFolderLabel } from '../../utils';
 import { TImage, TImageGroup, TSubfolder } from 'custom_typings';
 
 function image(name: string, overrides: Partial<TImage> = {}): TImage {
@@ -162,6 +163,32 @@ suite('wzy-777.friendly-explorer: Gallery Test Suite', () => {
 		assert.deepEqual(
 			sorter.sort({ folders: [], images }, 'size', false).images.map(item => item.name),
 			['large.jpg', 'small.jpg', 'unknown.jpg'],
+		);
+	});
+
+	test('relativeFolderLabel(): Windows drive-letter case does not leak into labels', () => {
+		assert.strictEqual(
+			relativeFolderLabel('/D:/datasets/demo', '/d:/datasets/demo', true),
+			'',
+		);
+		assert.strictEqual(
+			relativeFolderLabel('/D:/datasets/demo', '/d:/datasets/demo/train', true),
+			'train',
+		);
+		assert.strictEqual(
+			relativeFolderLabel('/D:/datasets/demo/', '/d:/datasets/demo/train/', true),
+			'train',
+		);
+	});
+
+	test('relativeFolderLabel(): case-sensitive roots and sibling prefixes', () => {
+		assert.strictEqual(
+			relativeFolderLabel('/home/user/demo', '/home/user/demo/train', false),
+			'train',
+		);
+		assert.strictEqual(
+			relativeFolderLabel('/home/user/demo', '/home/user/demo2/train', false),
+			'../demo2/train',
 		);
 	});
 });

@@ -563,10 +563,36 @@ export function createFolderStub(uri: vscode.Uri): TFolder {
 	};
 }
 
+/**
+ * Relative label for a folder under `rootPath` ("" for the root itself).
+ *
+ * `path.posix.relative` is case-sensitive, but VS Code can report the
+ * workspace folder with an upper-case drive letter (`/D:/...`) while
+ * `findFiles` normalizes descendants to lower case (`/d:/...`). Comparing the
+ * prefix ourselves (case-insensitively on Windows) avoids recursive group
+ * labels such as "../../../d:/datasets/...".
+ */
+export function relativeFolderLabel(
+	rootPath: string,
+	folderPath: string,
+	caseInsensitive = process.platform === "win32",
+) {
+	const stripTrailingSlash = (value: string) => value.replace(/\/+$/, "");
+	const root = stripTrailingSlash(rootPath);
+	const folder = stripTrailingSlash(folderPath);
+	const comparableRoot = caseInsensitive ? root.toLowerCase() : root;
+	const comparableFolder = caseInsensitive ? folder.toLowerCase() : folder;
+	if (comparableFolder === comparableRoot) { return ""; }
+	const prefix = comparableRoot.endsWith("/") ? comparableRoot : `${comparableRoot}/`;
+	if (comparableFolder.startsWith(prefix)) {
+		return folder.slice(prefix.length);
+	}
+	return path.posix.relative(root, folder);
+}
+
 /** Display label for a group relative to the recursive root (root name for the root itself). */
 export function getRelativeFolderLabel(rootUri: vscode.Uri, folderUri: vscode.Uri) {
-	const relative = path.posix.relative(rootUri.path, folderUri.path);
-	return relative || getUriName(folderUri);
+	return relativeFolderLabel(rootUri.path, folderUri.path) || getUriName(folderUri);
 }
 
 export function getImageSizeStat(images: TImage[]) {

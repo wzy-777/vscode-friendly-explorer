@@ -2,47 +2,66 @@
 
 [![](https://github.com/wzy-777/vscode-friendly-explorer/actions/workflows/test.yml/badge.svg?branch=main)](https://github.com/wzy-777/vscode-friendly-explorer/actions/workflows/test.yml)
 
-A light-weighted extension that brings you a Windows Explorer-style file browser and organizer in VS Code, especially for remote / cloud development. Images get thumbnails; every other file gets a file-type icon and opens in its normal editor.
+A Windows Explorer-style file manager for VS Code. Every file in the folder is listed — images get thumbnails, everything else gets a file-type icon — and you can sort, multi-select, move, delete, and create folders without leaving the editor. Built for remote / SSH and cloud development.
 
-> 📢 **Announcement** 📢 (March 12, 2024)
-> 
-> Hi Friendly File Explorer Users,
-> 
-> We're finally getting back on track with the extension development. Here’s what we really need from you:
-> - 💻 Code Contributions: Dive into the codebase and help us by submitting pull requests. Whether it’s adding new features, or improving the existing ones, your contributions are crucial. We'll lay out a contribution guideline soon (you may contribute to this too).
-> - 💡 Feature Suggestions: We welcome your ideas to make this tool more useful, especially for those in the computer vision field, where our extension has found a significant user base. But, suggestions for features that you think would be useful for all users are welcome too.
-> - 💬 Spread the Word: Share your experience with the extension. A wider user and contributor base helps drive the project forward.
-> 
-> Looking ahead, our goal is to collaborate closely with all users, addressing your needs and incorporating valuable enhancements. However, we may have limitations on addressing all issues promptly as we have our full-time jobs during weekdays. Your patience and contributions will highly be appreciated. Lastly, thank you for your continued support.
+![Grid view](docs/screenshots/grid.png)
 
-## Highlights
-- **Remote**: Excellent for browsing files on a cloud (e.g. via [SSH](https://marketplace.visualstudio.com/items?itemName=ms-vscode-remote.remote-ssh))
-- **Windows Explorer-style navigation**: Opens one folder at a time, shows its sub-folders and files, and lets you go back with an Up button (or `Backspace` / `Alt+Up`, `Cmd+Up` on macOS). Up continues to the file-system root, and the toolbar shows the full folder path — click it to type another path and press `Enter` to jump there.
-- **Images and other files**: Supported images are shown as thumbnails; every other file is shown with a file-type icon (code, PDF, archive, media, text, binary, generic) and opens in its normal editor when double-clicked.
-- **Three view modes**: Grid and List show the current folder's direct contents; Recursive shows every file under the current folder, grouped by sub-folder with collapsible sections and Expand All / Collapse All (respecting `files.exclude` and `search.exclude`, so `node_modules`/build output stay out). The list columns sort by Name / Size / Type / Date modified / Date created in ascending or descending order; sub-folders follow the name/date columns and otherwise stay name-ascending.
-- **Multi-selection**: `Ctrl/Cmd+Click` to toggle, `Shift+Click` for a range, drag on empty space for a selection rectangle, `Ctrl/Cmd+A` for everything, `Esc` to clear
-- **Organize**: Delete selected files or folders with the toolbar button or `Delete` key; drag selected items onto a sub-folder to move them there; right-click and choose **New Folder** (inside the folder/group you right-clicked) to create a folder
-- **Performance**: Lazy loading of thumbnails
-- **Refresh**: Automatically updates the current folder as files are modified, added, or deleted (a manual Refresh button is also available)
-- **Light**: Extension size less than 1 MB, installation time is typically negligible
+## Why use it?
 
-## Usage
-> The demo below was recorded for v1.0.0; the current version uses the Windows Explorer-style single-folder view described above.
+VS Code's built-in Explorer is optimized for source code, and the built-in image preview shows one image at a time. Friendly File Explorer turns a folder into a real file browser:
 
-![demo](docs/demo-v1.0.0.gif)
+- **See everything**: thumbnails for images; file-type icons for code, PDFs, archives, media, text, binaries, and generic files.
+- **Manage files in place**: `Ctrl/Cmd+Click`, `Shift+Click`, a drag selection rectangle, `Ctrl/Cmd+A`; drag items onto a folder to move them; delete with confirmation; right-click to create a **New Folder**.
+- **Three views**: Grid and List show the current folder; Recursive groups every file under the current folder by sub-folder, with collapsible sections and Expand All / Collapse All.
+- **Sortable list**: Name, Size, Type, Date modified, and Date created, ascending or descending.
+- **Remote-first**: works over SSH, Dev Containers, WSL, and other remote file systems. There is no separate download step: images are read through VS Code's file system API and displayed in place.
+- **Fast on large folders**: the panel opens immediately, sizes and dates load in the background, and thumbnails are lazy-loaded.
+- **Lightweight**: the packaged extension is well under 1 MB and has no external service.
+- **Jump anywhere**: click the full path in the toolbar to type an absolute path, a `file://` URI, a `//server/share` UNC path, or a path relative to the current folder.
 
-- Right-click a folder in the Explorer and choose **Open Friendly Explorer**, or press `Alt+G` while the Explorer has focus. VS Code does not expose the Explorer selection to extension keybindings, so the shortcut opens the workspace folder (it asks which one in a multi-root workspace).
-- Single-click an item to select it; double-click an image to open it in the viewer, a folder to enter it, or any other file to open it in its normal editor.
-- Drag selected files/folders onto a sub-folder card or row to move them.
-- Right-click the content area (or a folder/group header) and choose **New Folder** to create a folder in the current folder or inside the clicked folder.
-- Use the Grid/List buttons for the current folder, or the Recursive (tree) button to see all files under the current folder grouped by sub-folder. In recursive view, click a folder header to collapse/expand it, double-click it to enter that folder, use Expand All / Collapse All, and drag selected files onto another folder header to move them.
-- The toolbar shows the full current folder path (click to edit and jump to another folder), an Up button, a Refresh button, view toggles, and sorting controls.
+## List and recursive views
 
-All files are listed. Images matching the supported extensions are rendered as thumbnails; other files use file-type icons. Recursive view applies VS Code's `files.exclude` and `search.exclude` settings (not `.gitignore`), and empty folders are hidden there (create one and switch to Grid/List to open it).
+### List
 
-See [here](docs/photo_credits.md) for the photo credits.
+![List view](docs/screenshots/list.png)
+
+### Recursive
+
+![Recursive view](docs/screenshots/recursive.png)
+
+## Quick start
+
+1. Install from the [Visual Studio Marketplace](https://marketplace.visualstudio.com/items?itemName=wzy-777.friendly-explorer).
+2. Right-click a folder in the Explorer and choose **Open Friendly Explorer**, or press `Alt+G` while the Explorer has focus.
+3. Click to select; double-click an image to open it in the viewer, a folder to enter it, or any other file in its normal editor.
+
+The gallery opens the workspace folder; use the path bar or the Up button to move around. `Backspace` / `Alt+Up` (`Cmd+Up` on macOS) goes to the parent folder, up to the file-system root.
+
+## File management
+
+- **Select**: `Ctrl/Cmd+Click` toggles, `Shift+Click` selects a range, drag on empty space for a selection rectangle, `Ctrl/Cmd+A` selects everything, `Esc` clears.
+- **Move**: drag selected items onto a sub-folder card, or onto a folder header in Recursive view. Name conflicts are checked before anything moves.
+- **Delete**: use the toolbar button or the `Delete` key, with a confirmation dialog. Local file systems use the system Trash / Recycle Bin where supported; remote and virtual file systems delete permanently.
+- **New Folder**: right-click the content area (or a folder / group header) and choose **New Folder**. The name is validated against the target file system.
+- **Refresh**: the current folder is watched and updates automatically; the toolbar button forces a rescan.
+
+## Remote / SSH
+
+Open a folder over [Remote - SSH](https://marketplace.visualstudio.com/items?itemName=ms-vscode-remote.remote-ssh), Dev Containers, WSL, or any other file system provider, then run **Open Friendly Explorer**. Remote deletes are permanent (after confirmation) because remote file systems do not expose a Trash API.
+
+## Supported image formats
+
+`jpg`, `jpe`, `jpeg`, `jif`, `jfif`, `jfi`, `png`, `bmp`, `gif`, `ico`, `webp`, `avif`, `svg`.
+
+All other files are still listed and open in their normal editor. Recursive view respects VS Code's `files.exclude` and `search.exclude` settings (not `.gitignore`); empty folders are hidden there.
+
+## Settings
+
+- `sorting.byPathOptions.*` — locale matching, case, numeric, and punctuation rules used by name sorting.
+- `telemetry.fexp.isTelemetryEnabled` — opt out of telemetry. See [`telemetry.json`](telemetry.json) for the events.
 
 ## Like this work?
-- ⭐ Star this project on [GitHub](https://github.com/wzy-777/vscode-friendly-explorer) or [Visual Studio Marketplace](https://marketplace.visualstudio.com/items?itemName=wzy-777.friendly-explorer)
-- ↪️ Share it with your friends: [Twitter](https://twitter.com/intent/tweet?text=Just%20discovered%20this%20on%20the%20%23VSMarketplace%3A%20https%3A%2F%2Fmarketplace.visualstudio.com%2Fitems%3FitemName%3Dwzy-777.friendly-explorer), [Facebook](https://www.facebook.com/sharer/sharer.php?u=https://marketplace.visualstudio.com/items?itemName=wzy-777.friendly-explorer)
-- 🖥️ Contribute to the project: Start an [issue](https://github.com/wzy-777/vscode-friendly-explorer/issues/new) or [fork](https://github.com/wzy-777/vscode-friendly-explorer/fork) the repository.
+
+- ⭐ Star the project on [GitHub](https://github.com/wzy-777/vscode-friendly-explorer) or rate it on the [Marketplace](https://marketplace.visualstudio.com/items?itemName=wzy-777.friendly-explorer&ssr=false#review-details).
+- 🐛 Report bugs or request features in [GitHub Issues](https://github.com/wzy-777/vscode-friendly-explorer/issues).
+- 🖥️ Contribute code: fork the repository and open a pull request.

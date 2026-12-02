@@ -1,0 +1,25 @@
+name: Publish to Open VSX
+
+# Manual workflow. Before running it:
+# 1. Claim the `wzy-777` namespace at https://open-vsx.org (sign in with GitHub).
+# 2. Create an access token at https://open-vsx.org/user-settings/tokens.
+# 3. Add it as the `OVSX_PAT` repository secret (Settings > Secrets and variables > Actions).
+on:
+  workflow_dispatch:
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+      - run: npm ci
+      - name: Package
+        run: npx vsce package --out friendly-explorer.vsix
+      - name: Publish to Open VSX
+        run: npx --yes ovsx publish friendly-explorer.vsix -p "$OVSX_PAT"
+        env:
+          OVSX_PAT: ${{ secrets.OVSX_PAT }}

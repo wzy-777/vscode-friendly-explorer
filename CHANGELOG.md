@@ -14,6 +14,7 @@
 - Delete and move operations show the loading indicator immediately, including while the confirmation dialog is open; background metadata batches no longer hide it.
 
 ### Fixed
+- Recursive group headers now show `train`, `val`, … instead of `../../../d:/…` paths when VS Code reports the workspace drive letter with different casing from `findFiles` results.
 - Grid and recursive cards no longer squeeze and vertically clip file names when a portrait image is tall; names wrap to two lines, and hovering a card shows the complete file name in the metadata tooltip (long unbroken names now wrap instead of being clipped).
 - Typing non-ASCII folder paths with a CJK IME no longer commits the partially composed text when `Enter` selects an IME candidate.
 - If the automatic rescan after a delete/move fails (e.g. a remote connection blip), the gallery now schedules one retry instead of leaving the deleted entries on screen until a manual refresh.

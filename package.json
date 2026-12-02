@@ -1,13 +1,18 @@
 {
 	"name": "friendly-explorer",
 	"displayName": "Friendly File Explorer",
-	"description": "Browse and organize files (image thumbnails, file-type icons) in Windows Explorer-style grid, list or recursive grouped views, especially for remote development.",
+	"description": "A Windows Explorer-style file manager for VS Code with image thumbnails, file-type icons, grid/list/recursive views, and move/delete/New Folder — built for remote and SSH development.",
 	"version": "1.5.0",
 	"publisher": "wzy-777",
 	"repository": {
 		"type": "git",
 		"url": "https://github.com/wzy-777/vscode-friendly-explorer"
 	},
+	"homepage": "https://github.com/wzy-777/vscode-friendly-explorer#readme",
+	"bugs": {
+		"url": "https://github.com/wzy-777/vscode-friendly-explorer/issues"
+	},
+	"license": "MIT",
 	"icon": "docs/logo-128.png",
 	"galleryBanner": {
 		"color": "#000000",
@@ -22,14 +27,36 @@
 		"Machine Learning"
 	],
 	"keywords": [
-		"image",
-		"remote",
-		"remote development",
-		"view",
-		"visualization",
 		"file explorer",
 		"file manager",
-		"organize"
+		"file browser",
+		"image gallery",
+		"image viewer",
+		"image preview",
+		"photo gallery",
+		"browse images",
+		"thumbnail",
+		"thumbnails",
+		"file icons",
+		"organize files",
+		"folder",
+		"directory",
+		"remote",
+		"remote development",
+		"ssh",
+		"remote ssh",
+		"cloud",
+		"dataset",
+		"computer vision",
+		"machine learning",
+		"data science",
+		"visualization",
+		"move files",
+		"delete files",
+		"new folder",
+		"avif",
+		"webp",
+		"svg"
 	],
 	"activationEvents": [
 		"onCommand:fexp.openGallery",
