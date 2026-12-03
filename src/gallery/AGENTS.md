@@ -46,7 +46,7 @@
 - `moveItems`：`{ ids: string[], targetFolderId }`；扩展端并行检查重名后用 `workspace.fs.rename` 移动（同样有界并发）。recursive 模式下目标是分组文件夹，已在目标文件夹内的文件会被过滤。取消 / 早退时扩展端回 `responseError` 清除 Loading。
 
 扩展端 → 前端：
-- `responseView`：`content` 为 JSON 字符串，包含 `generation`（用于丢弃过期消息）、`revision`（每次视图变化自增，用于丢弃过期的分页响应）、`root { name, path, displayPath, canGoUp }`、`viewMode`、`sort`、`query`、可选的 `pathRequestId`（仅由 `navigateToPath` 触发的响应携带），以及：
+- `responseView`：`content` 为 JSON 字符串，包含 `generation`（用于丢弃过期消息）、`revision`（每次视图变化自增，用于丢弃过期的分页响应）、`root { name, path, displayPath, canGoUp }`、`missing`（当前根目录已不存在）、`viewMode`、`sort`、`query`、可选的 `pathRequestId`（仅由 `navigateToPath` 触发的响应携带），以及：
   - grid/list：`folders: id[]`、`images: id[]`（排序 + 搜索过滤后的完整 ID 顺序）。
   - recursive：`groups: [{ id, label, imageIds: id[] }]`（`folders` / `images` 为空数组）。
   - `counts: { folders, files, totalFolders, totalFiles }`（前两个是过滤后的数量，后两个是未过滤总数）。
@@ -73,9 +73,9 @@
 - `generation` 不匹配的 `responseView` / `responseMetadata` 消息会被忽略。
 
 ## 交互
-- 单击选中；Ctrl/Cmd+Click 切换；Shift+Click 按完整模型顺序选区间（跨越未挂载的窗口也可以）；空白处拖拽框选（拖到上下边缘自动滚动，拖拽过程中用滚轮滚动也会继续更新命中）；Ctrl/Cmd+A 全选（焦点在按钮/空闲路径框时同样生效；搜索框或路径编辑中保留原生文字全选；全选会清除浏览器文字选区）。Ctrl+A 分支必须 `stopPropagation()`：VS Code webview 宿主会在 keydown 之后再次执行自己的 selectAll（对整个文档 `execCommand('selectAll')`），只 `preventDefault()` 挡不住；Esc 清除；Delete 删除；Enter 打开单个选中项。
+- 单击选中；Ctrl/Cmd+Click 切换；Shift+Click 按完整模型顺序选区间（跨越未挂载的窗口也可以）；空白处拖拽框选（默认重新选择；Ctrl/Cmd+拖拽在保留原选择的基础上按条目切换——扫过已选中的取消、未选中的加入；拖到上下边缘自动滚动，拖拽过程中用滚轮滚动也会继续更新命中）；Ctrl/Cmd+A 全选（焦点在按钮/空闲路径框时同样生效；搜索框或路径编辑中保留原生文字全选；全选会清除浏览器文字选区）。Ctrl+A 分支必须 `stopPropagation()`：VS Code webview 宿主会在 keydown 之后再次执行自己的 selectAll（对整个文档 `execCommand('selectAll')`），只 `preventDefault()` 挡不住；Esc 清除；Delete 删除；Enter 打开单个选中项。
 - 双击文件条目通过 `vscode.open` 打开（图片进入 Viewer，其他文件进入默认编辑器）；双击文件夹进入（grid/list）。
-- HTML5 拖拽：文件条目 `draggable`，拖到 `.folder-item`（grid/list 的子文件夹卡片，或 recursive 的 `.folder-bar`）上移动；自身/选中文件夹不能作为目标；扩展端再次校验重名与自包含。
+- HTML5 拖拽：文件条目 `draggable`，拖到 `.folder-item`（grid/list 的子文件夹卡片，或 recursive 的 `.folder-bar`）上移动；自身/选中文件夹不能作为目标；扩展端再次校验重名与自包含。grid/recursive 卡片只有可见缩略图/图标（`isPointOnRenderedImage()`，`scale-down` 的 letterbox 不算）是拖拽把手：卡片空白区域按下会启动框选，Shift+Click 仍走区间选择；list 行保持整行拖拽。
 - 在内容区右键打开自定义 `.context-menu`：**Cut / Copy / Paste**、**Copy Path / Copy Relative Path**、**Reveal in VS Code Explorer**、**New Folder**。右键未选中条目时 Cut/Copy 与 Copy Path/Copy Relative Path 只作用于该条目；右键已选中条目或空白处作用于整个选择。Copy Path 输出可粘进终端的原生绝对路径，Copy Relative Path 相对当前根目录；多选时按视图顺序每行一个。Paste 的目标是右键的文件夹/分组，空白处为当前根目录。菜单支持 Esc、上下键、点击外部/滚动/失焦关闭，禁用项（空剪贴板的 Paste、多选时的 Reveal）不参与键盘焦点。
 - 文件名/文件夹名是可选文本：mousedown 落在名称上时临时把卡片 `draggable` 设为 false，让浏览器进行文本选择；从缩略图/图标拖动仍然移动条目。选中文本后 `Ctrl/Cmd+C` 走浏览器默认复制，不经过条目剪贴板。
 - recursive 的文件夹栏单击展开/折叠、双击进入该文件夹；工具栏 Expand All / Collapse All 只在该模式显示。
@@ -95,6 +95,7 @@
 `GalleryWebview.createFileWatcher()`：
 - grid/list：`RelativePattern(rootUri, '*')`，监听当前文件夹的直接子项。
 - recursive：`RelativePattern(rootUri, '**/*')`，递归监听所有文件（分组只包含至少有一个文件的文件夹，空文件夹不显示）。`isExcludedWatcherPath()` 会丢弃落在 `files.exclude`/`search.exclude` 路径下的事件（例如 `.git/index`、`node_modules`、构建输出），避免这些不会出现在列表里的改动触发全量重扫。
+- **根目录自身的存亡**：额外用 `RelativePattern(parentUri, '*')` 监听父级，只在事件 URI 等于 `rootUri` 时刷新；根目录被删除时根 watcher 可能收不到事件。扫描当前根目录得到 `FileNotFound`（兼容 `EntryNotFound` code）时 `refresh()` 走 `setMissingRoot()`：清空 `contents`/`recursiveGroups`、`responseView.missing = true`，前端显示 “This folder no longer exists…” 而不是沿用旧 listing（旧实现会保留占位图和文件名）。其他扫描错误仍用 `resyncAfterFailedScan()` 保留旧 listing。recursive 的 `findFiles` 对缺失根返回空数组而不会抛错，因此空结果会额外 `stat(rootUri)` 来区分“空目录”和“不存在”；这个探测只在 `FileNotFound` 时否决空扫描，`NoPermissions` / `Unavailable` 等瞬时错误按“目录存在”处理。`navigateTo()` 失败时若错误是 `FileNotFound`，会再 stat 当前根目录：根也没了才进入 missing，否则保留旧视图并补排一次刷新（导航会取消待执行的 watcher 刷新）。根目录重建或 Refresh 成功后 `missing` 清除并恢复正常视图；恢复路径重建 watcher 后还要补排一次 `scheduleRefresh()`，避免 `createFileWatcher()` 清掉扫描期间排队的刷新而漏掉新文件。
 - create / change / delete 都做 250ms 防抖后的**全量重扫**（列表阶段仍只有一次 `readDirectory` / `findFiles`，统计在后台进行）；change 通过比较新 `mtime` 与上次已知值（`knownMtimes`），或 watcher 记录的 change URI，在 metadata 批里标记 `changed`。
 - 扩展自己的删除/移动会先登记 `expectWatcherChange()`（文件按 URI 精确匹配，文件夹按前缀匹配，5s 过期，且只忽略对应的 change type：删除→`delete`，移动源→`delete`、目标→`create`）；随后 watcher 收到的对应事件会被忽略，避免在显式 `refresh()` 之后再全量重扫/重统计一遍，而同路径上的恢复/外部编辑仍会触发刷新。过期条目在登记和收到事件时都会清理。删除/移动本身用 `utils.mapConcurrent()` 有界并发；操作后的 `refresh()` 若失败，扩展端在 `containsAnyItem()` 仍能看到这些条目时会再 `scheduleRefresh()` 一次，避免被抑制的 watcher 事件成为唯一刷新来源而永久显示旧列表。
 - 正在导航（`navigationPending > 0`）时 watcher 刷新会延后（`refreshQueued`），在导航队列排空后再执行，避免取消用户发起的目录切换；导航失败时用当前 listing 重新对齐 generation 并清除 Loading。

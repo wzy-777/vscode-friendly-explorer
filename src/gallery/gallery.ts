@@ -124,6 +124,8 @@ class GalleryWebview {
 	/** Incremented for every view message (sort, search, refresh); stale page responses are dropped. */
 	private viewRevision = 0;
 	private searchQuery = "";
+	/** Set when a scan proves the current root folder no longer exists. */
+	private rootMissing = false;
 	/** Visible items of the current view, rebuilt whenever the view is posted. */
 	private itemById = new Map<string, TImage | TSubfolder>();
 	private groupById = new Map<string, {
@@ -292,6 +294,7 @@ class GalleryWebview {
 
 			this.contents = this.sortFolder(folder);
 			this.contentsGeneration = generation;
+			this.rootMissing = false;
 			this.statsPreviousMtimes = new Map();
 			this.statsChangedUris = new Set();
 			this.pendingStatIds.clear();
@@ -310,6 +313,7 @@ class GalleryWebview {
 			if (!this.disposed && generation === this.contentGeneration) {
 				this.contents = utils.createFolderStub(this.rootUri);
 				this.contentsGeneration = generation;
+				this.rootMissing = GalleryWebview.isFileNotFound(error);
 			}
 			this.showError(error);
 		}
@@ -601,6 +605,7 @@ class GalleryWebview {
 					displayPath: utils.getDisplayPath(this.rootUri),
 					canGoUp: this.canNavigateUp(),
 				},
+				missing: this.rootMissing,
 				viewMode: this.viewMode,
 				sort: {
 					valueName: this.customSorter.valueName,
@@ -755,6 +760,9 @@ class GalleryWebview {
 		}
 		this.refreshing = true;
 		const generation = ++this.contentGeneration;
+		// A successful scan after a missing root must rebuild the watchers: the
+		// old ones were bound to a folder that no longer existed.
+		const wasMissing = this.rootMissing;
 		// Visible-stat requests from the previous listing must not block the new one.
 		this.pendingStatIds.clear();
 		const rootUri = this.rootUri;
@@ -777,9 +785,16 @@ class GalleryWebview {
 			this.statsChangedUris = changedSnapshot;
 			if (recursive) {
 				const groups = await utils.readRecursiveGroups(rootUri, token);
+				// findFiles returns an empty list for a missing root instead of
+				// throwing; stat so a deleted folder is distinguishable from an
+				// empty tree. Only FileNotFound may veto the empty scan.
+				if (groups.length === 0) {
+					await GalleryWebview.throwIfRootMissing(rootUri);
+				}
 				if (isStale()) { restoreChanged(); return; }
 				this.recursiveGroups = this.customSorter.sortRecursive(groups);
 				this.contentsGeneration = generation;
+				this.rootMissing = false;
 				if (this.postView(webview)) {
 					this.startStatsIfNeeded(webview, generation);
 				}
@@ -788,15 +803,27 @@ class GalleryWebview {
 				if (isStale()) { restoreChanged(); return; }
 				this.contents = this.sortFolder(folder);
 				this.contentsGeneration = generation;
+				this.rootMissing = false;
 				if (this.postView(webview)) {
 					this.startStatsIfNeeded(webview, generation);
 				}
+			}
+			if (wasMissing) {
+				this.createFileWatcher();
+				// createFileWatcher() clears a pending watcher refresh, but this
+				// recovery keeps the same root: rescan once more so files created
+				// after the scan snapshot are not missed.
+				this.scheduleRefresh();
 			}
 		} catch (error) {
 			restoreChanged();
 			if (!token.isCancellationRequested) {
 				if (generation === this.contentGeneration) {
-					this.resyncAfterFailedScan(webview, generation);
+					if (GalleryWebview.isFileNotFound(error)) {
+						this.setMissingRoot(webview, generation);
+					} else {
+						this.resyncAfterFailedScan(webview, generation);
+					}
 				}
 				this.showError(error);
 			}
@@ -1034,14 +1061,31 @@ class GalleryWebview {
 			if (recursive) {
 				// The recursive view only needs the root name/path from this.contents.
 				groups = await utils.readRecursiveGroups(uri, token);
+				// findFiles returns [] for a missing root; stat to distinguish
+				// a deleted folder from an empty tree. Only FileNotFound may
+				// abort the navigation.
+				if (groups.length === 0) {
+					await GalleryWebview.throwIfRootMissing(uri);
+				}
 				folder = utils.createFolderStub(uri);
 			} else {
 				folder = await utils.readFolder(uri);
 			}
 		} catch (error) {
 			if (!token.isCancellationRequested) {
+				// The target may be gone while the current root still exists;
+				// only enter the missing state when the root itself is gone.
+				const rootMissing = GalleryWebview.isFileNotFound(error)
+					&& await this.isCurrentRootMissing();
 				if (generation === this.contentGeneration) {
-					this.resyncAfterFailedScan(webview, generation);
+					if (rootMissing) {
+						this.setMissingRoot(webview, generation);
+					} else {
+						this.resyncAfterFailedScan(webview, generation);
+						// The navigation cancelled a pending watcher refresh;
+						// rescan so the vanished target leaves the old listing.
+						if (GalleryWebview.isFileNotFound(error)) { this.scheduleRefresh(); }
+					}
 				}
 				this.showError(error);
 			}
@@ -1072,6 +1116,7 @@ class GalleryWebview {
 			this.recursiveGroups = this.customSorter.sortRecursive(groups);
 		}
 		this.contentsGeneration = generation;
+		this.rootMissing = false;
 		// Search is per-folder; browsing elsewhere starts from the full listing.
 		this.searchQuery = "";
 		this.statsPreviousMtimes = previousMtimes;
@@ -1250,6 +1295,26 @@ class GalleryWebview {
 		this.watcher.onDidCreate(uri => onChange("create", uri), undefined, this.watcherDisposables);
 		this.watcher.onDidDelete(uri => onChange("delete", uri), undefined, this.watcherDisposables);
 		this.watcher.onDidChange(uri => onChange("change", uri), undefined, this.watcherDisposables);
+
+		// The root's own watcher may stop reporting once the folder itself is
+		// deleted. Watch the parent for delete/create of the root so the panel
+		// notices a missing folder without a manual refresh, and recovers when
+		// the folder is re-created.
+		const parentUri = utils.getParentUri(this.rootUri);
+		if (parentUri) {
+			const parentWatcher = vscode.workspace.createFileSystemWatcher(
+				new vscode.RelativePattern(parentUri, '*')
+			);
+			const isRootUri = (uri: vscode.Uri) =>
+				utils.isEqualOrParentUri(uri, this.rootUri)
+				&& utils.isEqualOrParentUri(this.rootUri, uri);
+			const onRootChange = (uri: vscode.Uri) => {
+				if (isRootUri(uri)) { this.scheduleRefresh(); }
+			};
+			parentWatcher.onDidDelete(onRootChange, undefined, this.watcherDisposables);
+			parentWatcher.onDidCreate(onRootChange, undefined, this.watcherDisposables);
+			this.watcherDisposables.push(parentWatcher);
+		}
 	}
 
 	/** Whether any of `ids` is still present in the active listing. */
@@ -1884,6 +1949,29 @@ class GalleryWebview {
 	}
 
 	/**
+	 * Stat a root whose scan was empty: a missing folder aborts, but provider
+	 * errors (NoPermissions / Unavailable / Unknown) do not prove absence and
+	 * must not veto an already successful empty scan.
+	 */
+	private static async throwIfRootMissing(uri: vscode.Uri) {
+		try {
+			await vscode.workspace.fs.stat(uri);
+		} catch (error) {
+			if (GalleryWebview.isFileNotFound(error)) { throw error; }
+		}
+	}
+
+	/** Whether the current root itself is gone; other stat errors count as existing. */
+	private async isCurrentRootMissing() {
+		try {
+			await vscode.workspace.fs.stat(this.rootUri);
+			return false;
+		} catch (error) {
+			return GalleryWebview.isFileNotFound(error);
+		}
+	}
+
+	/**
 	 * Keep the generation counters aligned after a failed scan so sorting and
 	 * view switches still operate on the listing the webview is showing.
 	 */
@@ -1893,6 +1981,22 @@ class GalleryWebview {
 			this.contents = utils.createFolderStub(this.rootUri);
 		}
 		this.contentsGeneration = generation;
+		this.postView(webview);
+	}
+
+	/**
+	 * Replace the listing when the root folder itself was deleted. Keeping the
+	 * old contents would leave placeholder images and file names on screen even
+	 * though their HTML and metadata requests can no longer be fulfilled.
+	 */
+	private setMissingRoot(webview: vscode.Webview, generation: number) {
+		if (this.disposed || generation !== this.contentGeneration) { return; }
+		this.rootMissing = true;
+		this.contents = utils.createFolderStub(this.rootUri);
+		this.recursiveGroups = [];
+		this.contentsGeneration = generation;
+		this.pendingStatIds.clear();
+		this.statsRun = undefined;
 		this.postView(webview);
 	}
 
@@ -1914,6 +2018,15 @@ class GalleryWebview {
 			generation: this.contentGeneration,
 			pathRequestId,
 		});
+	}
+
+	/** FileSystemError codes survive the extension-host boundary as plain codes. */
+	private static isFileNotFound(error: unknown) {
+		if (typeof error !== "object" || error === null) { return false; }
+		const code = (error as { code?: unknown }).code;
+		// FileSystemError.FileNotFound exposes "FileNotFound"; some hosts
+		// surface the underlying provider code "EntryNotFound".
+		return code === "FileNotFound" || code === "EntryNotFound";
 	}
 
 	private showError(error: unknown) {

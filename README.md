@@ -44,15 +44,15 @@ The gallery opens the workspace folder; use the path bar or the Up button to mov
 
 ## File management
 
-- **Select**: `Ctrl/Cmd+Click` toggles, `Shift+Click` selects a range, drag on empty space for a selection rectangle (auto-scrolls near the top/bottom edge, and keeps selecting while you scroll the mouse wheel), `Ctrl/Cmd+A` selects all items without selecting file names or the path text, `Esc` clears. The toolbar keeps showing the folder/file totals next to the selected count.
-- **Move**: drag selected items onto a sub-folder card, or onto a folder header in Recursive view. Name conflicts are checked before anything moves.
+- **Select**: `Ctrl/Cmd+Click` toggles, `Shift+Click` selects a range, drag on empty space for a selection rectangle (auto-scrolls near the top/bottom edge, and keeps selecting while you scroll the mouse wheel). Hold `Ctrl/Cmd` while dragging to toggle the swept items — already-selected ones are deselected. `Ctrl/Cmd+A` selects all items without selecting file names or the path text, `Esc` clears. The toolbar keeps showing the folder/file totals next to the selected count.
+- **Move**: drag a thumbnail or file/folder icon onto a sub-folder card, or onto a folder header in Recursive view. Dragging a grid card's blank space starts a selection rectangle instead, like Windows Explorer. Name conflicts are checked before anything moves.
 - **Cut / Copy / Paste**: right-click an item (or a selection) → **Cut** or **Copy**; right-click the destination folder / group header (or empty space for the current folder) → **Paste**. Existing names are never overwritten; paste aborts with a message instead. Clipboard contents survive navigation and refresh within the panel.
 - **Reveal**: right-click an item → **Reveal in VS Code Explorer** to select it in VS Code's Explorer.
 - **Copy paths**: right-click an item (or a selection) → **Copy Path** for the native absolute path, or **Copy Relative Path** for a path relative to the current gallery folder (`.` for the folder itself). On Windows, relative paths use backslashes; absolute paths work directly in a terminal on the machine hosting the files. Multiple items are copied one per line in view order.
 - **Copy a name**: drag across a displayed file or folder name and use `Ctrl/Cmd+C`. (Dragging from a name selects text; drag from the thumbnail or icon to move the item.)
 - **Delete**: use the toolbar button or the `Delete` key, with a confirmation dialog. Local file systems use the system Trash / Recycle Bin where supported; remote and virtual file systems delete permanently.
 - **New Folder**: right-click the content area (or a folder / group header) and choose **New Folder**. The name is validated against the target file system.
-- **Refresh**: the current folder is watched and updates automatically; the toolbar button forces a rescan.
+- **Refresh**: the current folder is watched and updates automatically; the toolbar button forces a rescan. If the open folder is deleted externally, the panel replaces the listing with a “folder no longer exists” message (Up still opens the parent) and recovers when the folder is re-created.
 
 ## Remote / SSH
 

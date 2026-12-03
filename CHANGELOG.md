@@ -3,11 +3,14 @@
 ## [Unreleased]
 ### Added
 - **Copy Path** and **Copy Relative Path** in the context menu. **Copy Path** copies the native absolute path (`C:\…`, `\\server\share\…`, or the remote host's POSIX path), ready to paste into a terminal. **Copy Relative Path** copies the path relative to the folder currently open in the gallery (`.` for the folder itself), using backslashes on Windows. Multi-selections copy one path per line in view order.
+- `Ctrl/Cmd + drag` marquee toggling: sweeping over selected items deselects them while unselected items are added, matching `Ctrl/Cmd + Click`. A plain drag still starts a fresh selection.
+- Grid cards now behave like Windows Explorer: dragging the thumbnail or file/folder icon moves the item, while dragging the card's blank space — including the letterbox around a scaled-down image — starts a selection rectangle. List rows keep their whole-row drag.
 
 ### Fixed
 - `Ctrl/Cmd+A` now selects all items even when focus is on a toolbar button or the path box, and no longer leaves file names or the path text highlighted by the browser's native select-all. Text fields (the search box and an edited path) keep their normal select-all behavior.
 - The toolbar keeps the folder and file totals visible while items are selected, e.g. `3 selected, 5 folders, 120 files`.
 - Drag selection now anchors its origin in the page, so scrolling the mouse wheel (or auto-scrolling near the top/bottom edge) extends the swept area and keeps earlier items selected instead of moving the hit rectangle away from them.
+- When the folder open in the gallery is deleted externally, the panel clears the stale placeholder images and file names and shows “This folder no longer exists. Use Up to open its parent, or Refresh to try again.” instead of keeping the old listing. Refresh now detects this in Grid, List and Recursive views, a parent-folder watcher notices the deletion without a manual refresh, and the view recovers when the folder is re-created.
 
 ## [1.6.0] - 2026-12-02
 ### Added

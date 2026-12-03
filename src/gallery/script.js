@@ -19,6 +19,8 @@ const ITEM_META_CACHE_LIMIT = 5000;
 const GROUP_BAR_CACHE_LIMIT = 1000;
 const TOOLBAR_HEIGHT = 52;
 const LIST_HEADER_HEIGHT = 30;
+const MISSING_FOLDER_TEXT =
+	"This folder no longer exists. Use Up to open its parent, or Refresh to try again.";
 
 /* ------------------------------ state ------------------------------ */
 
@@ -850,6 +852,10 @@ class DOMManager {
 	/* ------------------------------ flat window ------------------------------ */
 
 	static renderFlat(contentElement) {
+		if (gView.missing) {
+			DOMManager.showEmpty(contentElement, MISSING_FOLDER_TEXT);
+			return;
+		}
 		const total = gFlatIds.length;
 		if (total === 0) {
 			DOMManager.showEmpty(contentElement, gView.query
@@ -962,6 +968,10 @@ class DOMManager {
 	}
 
 	static renderRecursive(contentElement) {
+		if (gView.missing) {
+			DOMManager.showEmpty(contentElement, MISSING_FOLDER_TEXT);
+			return;
+		}
 		if (!gView.groups || gView.groups.length === 0) {
 			DOMManager.showEmpty(contentElement, gView.query
 				? `No matches for "${gView.query}".`
@@ -1615,9 +1625,61 @@ class EventListener {
 
 	static onContentMouseDown(event) {
 		if (event.button !== 0) { return; }
-		if (event.target.closest(".gallery-item")) { return; }
+		const card = event.target.closest(".gallery-item");
+		if (card) {
+			// Shift+Click keeps its range-selection semantics on the card.
+			if (event.shiftKey || !EventListener.isCardBlankSpot(event, card)) { return; }
+			// A grid card's blank space starts a rubber band instead of moving
+			// the file, like Windows Explorer; only the rendered thumbnail or
+			// icon is a drag handle. Disable the card's HTML5 drag for this
+			// gesture (onMarqueeUp restores it).
+			card.draggable = false;
+			EventListener.startMarquee(event, card);
+			return;
+		}
 		if (event.target.closest("button, input, select, textarea, a")) { return; }
 		EventListener.startMarquee(event);
+	}
+
+	/**
+	 * Whether the pointer is on blank space inside a grid card rather than on
+	 * the rendered image/icon (drag-move) or the selectable name (text select).
+	 * List rows keep their whole-row drag behavior.
+	 */
+	static isCardBlankSpot(event, card) {
+		if (card.classList.contains("list-row")) { return false; }
+		const target = event.target;
+		if (target.closest(".filename, .item-name")) { return false; }
+		const image = target.closest("img");
+		if (!image) { return true; }
+		// Folder and file-type icons are drawn at the element's own size.
+		if (!image.classList.contains("image")) { return false; }
+		return !EventListener.isPointOnRenderedImage(event.clientX, event.clientY, image);
+	}
+
+	/**
+	 * Whether a point is on the visible part of a `scale-down` thumbnail.
+	 * Letterbox space inside the <img> box belongs to the card and starts a
+	 * marquee; the placeholder (no cached natural size) counts as the image.
+	 */
+	static isPointOnRenderedImage(clientX, clientY, image) {
+		const rect = image.getBoundingClientRect();
+		if (clientX < rect.left || clientX > rect.right
+			|| clientY < rect.top || clientY > rect.bottom) {
+			return false;
+		}
+		const match = /^(\d+) x (\d+)$/.exec(image.dataset.naturalSize || "");
+		if (!match) { return true; }
+		const naturalWidth = Number(match[1]);
+		const naturalHeight = Number(match[2]);
+		if (naturalWidth <= 0 || naturalHeight <= 0) { return true; }
+		const scale = Math.min(1, rect.width / naturalWidth, rect.height / naturalHeight);
+		const contentWidth = naturalWidth * scale;
+		const contentHeight = naturalHeight * scale;
+		const left = rect.left + (rect.width - contentWidth) / 2;
+		const top = rect.top + (rect.height - contentHeight) / 2;
+		return clientX >= left && clientX <= left + contentWidth
+			&& clientY >= top && clientY <= top + contentHeight;
 	}
 
 	/**
@@ -1669,7 +1731,7 @@ class EventListener {
 		window.addEventListener("blur", restore);
 	}
 
-	static startMarquee(event) {
+	static startMarquee(event, card) {
 		const additive = event.ctrlKey || event.metaKey;
 		if (!additive) {
 			DOMManager.setSelection(new Set());
@@ -1681,6 +1743,7 @@ class EventListener {
 		document.body.appendChild(element);
 
 		gMarquee = {
+			card,
 			startX: event.clientX,
 			startY: event.clientY,
 			// The drag origin is anchored in document coordinates: scrolling
@@ -1807,12 +1870,23 @@ class EventListener {
 		}
 		gMarquee.confirmed = nextConfirmed;
 		const selection = new Set(gMarquee.initial);
-		for (const id of nextConfirmed) { selection.add(id); }
+		for (const id of nextConfirmed) {
+			// Ctrl/Cmd + drag toggles like Ctrl/Cmd + click: swept items that
+			// were selected at drag start are removed, the others are added.
+			// Positions are always re-evaluated against `initial`, so dragging
+			// back over an item restores its original state.
+			if (gMarquee.additive && gMarquee.initial.has(id)) {
+				selection.delete(id);
+			} else {
+				selection.add(id);
+			}
+		}
 		DOMManager.setSelection(selection);
 	}
 
 	static onMarqueeUp() {
 		if (!gMarquee) { return; }
+		if (gMarquee.card) { gMarquee.card.draggable = true; }
 		gMarquee.element.remove();
 		clearInterval(gMarquee.scrollTimer);
 		window.removeEventListener("mousemove", EventListener.onMarqueeMove);
@@ -1841,6 +1915,12 @@ class EventListener {
 	/* ------------------------------ drag & drop ------------------------------ */
 
 	static onDragStart(event) {
+		// A marquee started inside a card disabled its drag, but guard against
+		// a dragstart slipping through before the browser honors draggable.
+		if (gMarquee) {
+			event.preventDefault();
+			return;
+		}
 		const item = event.target.closest(".gallery-item");
 		if (!item) {
 			event.preventDefault();
