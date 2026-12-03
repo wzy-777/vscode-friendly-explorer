@@ -1,6 +1,6 @@
 # Change Log
 
-## [Unreleased]
+## [1.6.1] - 2026-12-03
 ### Added
 - **Copy Path** and **Copy Relative Path** in the context menu. **Copy Path** copies the native absolute path (`C:\…`, `\\server\share\…`, or the remote host's POSIX path), ready to paste into a terminal. **Copy Relative Path** copies the path relative to the folder currently open in the gallery (`.` for the folder itself), using backslashes on Windows. Multi-selections copy one path per line in view order.
 - `Ctrl/Cmd + drag` marquee toggling: sweeping over selected items deselects them while unselected items are added, matching `Ctrl/Cmd + Click`. A plain drag still starts a fresh selection.
