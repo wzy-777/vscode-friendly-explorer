@@ -44,7 +44,7 @@ The gallery opens the workspace folder; use the path bar or the Up button to mov
 
 ## File management
 
-- **Select**: `Ctrl/Cmd+Click` toggles, `Shift+Click` selects a range, drag on empty space for a selection rectangle, `Ctrl/Cmd+A` selects everything, `Esc` clears.
+- **Select**: `Ctrl/Cmd+Click` toggles, `Shift+Click` selects a range, drag on empty space for a selection rectangle (auto-scrolls near the top/bottom edge, and keeps selecting while you scroll the mouse wheel), `Ctrl/Cmd+A` selects all items without selecting file names or the path text, `Esc` clears. The toolbar keeps showing the folder/file totals next to the selected count.
 - **Move**: drag selected items onto a sub-folder card, or onto a folder header in Recursive view. Name conflicts are checked before anything moves.
 - **Cut / Copy / Paste**: right-click an item (or a selection) → **Cut** or **Copy**; right-click the destination folder / group header (or empty space for the current folder) → **Paste**. Existing names are never overwritten; paste aborts with a message instead. Clipboard contents survive navigation and refresh within the panel.
 - **Reveal**: right-click an item → **Reveal in VS Code Explorer** to select it in VS Code's Explorer.

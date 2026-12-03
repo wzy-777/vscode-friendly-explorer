@@ -432,6 +432,9 @@ class DOMManager {
 		gRenderRaf = requestAnimationFrame(() => {
 			gRenderRaf = 0;
 			DOMManager.renderView();
+			// Wheel scrolling during a marquee drag mounts a new window; the
+			// selection must be re-evaluated against it, not just re-rendered.
+			if (gMarquee) { EventListener.updateMarquee(); }
 		});
 	}
 
@@ -1175,7 +1178,12 @@ class DOMManager {
 		const counts = DOMManager.getCounts();
 		if (selectionInfo) {
 			if (selectedCount > 0) {
-				selectionInfo.textContent = `${selectedCount} selected`;
+				// Keep the view's totals visible while items are selected.
+				selectionInfo.textContent = [
+					`${selectedCount} selected`,
+					`${counts.folders} folder${counts.folders === 1 ? "" : "s"}`,
+					`${counts.images} file${counts.images === 1 ? "" : "s"}`,
+				].join(", ");
 			} else if (gView && gView.query) {
 				// In recursive view the "folders" are group headers, not matches.
 				const total = gViewMode === "recursive"
@@ -1675,6 +1683,11 @@ class EventListener {
 		gMarquee = {
 			startX: event.clientX,
 			startY: event.clientY,
+			// The drag origin is anchored in document coordinates: scrolling
+			// must extend the swept area instead of moving the whole rectangle
+			// away from items that were already selected.
+			startScrollX: window.scrollX,
+			startScrollY: window.scrollY,
 			lastX: event.clientX,
 			lastY: event.clientY,
 			additive,
@@ -1715,7 +1728,10 @@ class EventListener {
 		}
 		if (delta === 0) { return; }
 		window.scrollBy(0, delta);
-		// Mount the newly visible window before measuring selection hits.
+		// Mount the newly visible window before measuring selection hits; the
+		// scroll event that would normally invalidate the rects cache is
+		// delivered asynchronously.
+		gMarquee.rects = null;
 		DOMManager.renderView();
 		EventListener.updateMarquee();
 	}
@@ -1743,23 +1759,35 @@ class EventListener {
 		if (!gMarquee) { return; }
 		if (!gMarquee.rects) { gMarquee.rects = EventListener.measureItemRects(); }
 
-		const clientX1 = Math.min(gMarquee.startX, gMarquee.lastX);
-		const clientX2 = Math.max(gMarquee.startX, gMarquee.lastX);
-		const clientY1 = Math.min(gMarquee.startY, gMarquee.lastY);
-		const clientY2 = Math.max(gMarquee.startY, gMarquee.lastY);
-
-		const element = gMarquee.element;
-		element.style.left = `${clientX1}px`;
-		element.style.top = `${clientY1}px`;
-		element.style.width = `${clientX2 - clientX1}px`;
-		element.style.height = `${clientY2 - clientY1}px`;
-
 		const scrollX = window.scrollX;
 		const scrollY = window.scrollY;
-		const x1 = clientX1 + scrollX;
-		const x2 = clientX2 + scrollX;
-		const y1 = clientY1 + scrollY;
-		const y2 = clientY2 + scrollY;
+		const startDocX = gMarquee.startX + gMarquee.startScrollX;
+		const startDocY = gMarquee.startY + gMarquee.startScrollY;
+		const lastDocX = gMarquee.lastX + scrollX;
+		const lastDocY = gMarquee.lastY + scrollY;
+
+		const x1 = Math.min(startDocX, lastDocX);
+		const x2 = Math.max(startDocX, lastDocX);
+		const y1 = Math.min(startDocY, lastDocY);
+		const y2 = Math.max(startDocY, lastDocY);
+
+		// The overlay is fixed-position, so convert the document-space
+		// rectangle back to client coordinates for painting. Keep it below
+		// the sticky toolbar so controls stay legible while the origin
+		// scrolls out of view.
+		const element = gMarquee.element;
+		const paintLeft = Math.max(0, x1 - scrollX);
+		const paintTop = Math.max(TOOLBAR_HEIGHT, y1 - scrollY);
+		const paintRight = Math.min(window.innerWidth, x2 - scrollX);
+		const paintBottom = Math.min(window.innerHeight, y2 - scrollY);
+		element.style.left = `${paintLeft}px`;
+		element.style.top = `${paintTop}px`;
+		element.style.width = `${Math.max(0, paintRight - paintLeft)}px`;
+		element.style.height = `${Math.max(0, paintBottom - paintTop)}px`;
+
+		// A drag that only scrolls (pointer held still) still counts as a
+		// marquee gesture once it sweeps a non-trivial area.
+		if (x2 - x1 > 3 || y2 - y1 > 3) { gMarquee.moved = true; }
 
 		const measured = new Set();
 		const hits = new Set();
@@ -1802,6 +1830,10 @@ class EventListener {
 	}
 
 	static selectAll() {
+		// Drop any native text selection (file names / the path box) so only
+		// the item selection is highlighted after Ctrl/Cmd+A.
+		const textSelection = window.getSelection();
+		if (textSelection) { textSelection.removeAllRanges(); }
 		DOMManager.setSelection(new Set(DOMManager.getItemOrder()));
 		gAnchorId = null;
 	}
@@ -2278,6 +2310,23 @@ class EventListener {
 			EventListener.focusSearch();
 			return;
 		}
+		// Ctrl/Cmd+A must select items even when focus sits on a toolbar
+		// button or the idle path box; only a real text field keeps the
+		// browser's native select-all (e.g. the search box or an edited path).
+		if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "a") {
+			// VS Code's webview host forwards keydown to the workbench and
+			// re-runs its own selectAll (execCommand on the whole document)
+			// after this handler, even when preventDefault() was called.
+			// Stop the bubble before it reaches the host's window listener;
+			// a focused text field then keeps the browser's local select-all.
+			event.stopPropagation();
+			const inTextField = target && (target.isContentEditable
+				|| (target.closest && target.closest("input, textarea")));
+			if (inTextField) { return; }
+			event.preventDefault();
+			EventListener.selectAll();
+			return;
+		}
 		if (target && target.closest
 			&& target.closest("button, a, input, select, textarea, .current-path, [contenteditable='true']")) {
 			return;
@@ -2295,11 +2344,6 @@ class EventListener {
 			event.preventDefault();
 			DOMManager.setSelection(new Set());
 			gAnchorId = null;
-			return;
-		}
-		if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "a") {
-			event.preventDefault();
-			EventListener.selectAll();
 			return;
 		}
 		const upKey = (!isMac && event.key === "Backspace")

@@ -69,17 +69,17 @@
 - 移除元素前会对其中未加载的 `img[data-src]` 执行 `unobserve`，避免 IntersectionObserver 累积分离节点。
 - 缩略图真实图片加载失败时回退到 `data-placeholder`（初始占位图），保留 `data-src` 以便后续 `changed` 元数据重试；tooltip 的 `Dimensions` 只读取真实图片 `onload` 时缓存的 `data-natural-size`，未加载/失败时不显示，避免把占位图的 150×150（或失败时的 0×0）当成原图尺寸；悬停期间图片加载完成或失败会就地刷新提示。
 - 选择集按 ID 保留，刷新/搜索后自动剔除已不可见的条目；选择更新采用新旧集合差量。Shift+Click 的区间和 Ctrl+A 使用完整 ID 模型（`getItemOrder()`），不依赖 DOM。
-- 框选的矩形只在已挂载条目上测量；滚动（含边缘自动滚动）会先重渲染窗口再失效测量缓存，mousemove 仍只做纯算术判断。
+- 框选的命中区域以按下时的**文档坐标**为锚点（滚动只延伸/收缩扫过区域，不会把整个矩形平移走），只在已挂载条目上测量；滚动（滚轮滚动或拖到边缘自动滚动）会先失效测量缓存并重渲染窗口，再按新的挂载窗口重算命中；未挂载但此前已扫过的条目由 `confirmed` 保留。mousemove 仍只做纯算术判断。
 - `generation` 不匹配的 `responseView` / `responseMetadata` 消息会被忽略。
 
 ## 交互
-- 单击选中；Ctrl/Cmd+Click 切换；Shift+Click 按完整模型顺序选区间（跨越未挂载的窗口也可以）；空白处拖拽框选（支持边缘自动滚动）；Ctrl/Cmd+A 全选；Esc 清除；Delete 删除；Enter 打开单个选中项。
+- 单击选中；Ctrl/Cmd+Click 切换；Shift+Click 按完整模型顺序选区间（跨越未挂载的窗口也可以）；空白处拖拽框选（拖到上下边缘自动滚动，拖拽过程中用滚轮滚动也会继续更新命中）；Ctrl/Cmd+A 全选（焦点在按钮/空闲路径框时同样生效；搜索框或路径编辑中保留原生文字全选；全选会清除浏览器文字选区）。Ctrl+A 分支必须 `stopPropagation()`：VS Code webview 宿主会在 keydown 之后再次执行自己的 selectAll（对整个文档 `execCommand('selectAll')`），只 `preventDefault()` 挡不住；Esc 清除；Delete 删除；Enter 打开单个选中项。
 - 双击文件条目通过 `vscode.open` 打开（图片进入 Viewer，其他文件进入默认编辑器）；双击文件夹进入（grid/list）。
 - HTML5 拖拽：文件条目 `draggable`，拖到 `.folder-item`（grid/list 的子文件夹卡片，或 recursive 的 `.folder-bar`）上移动；自身/选中文件夹不能作为目标；扩展端再次校验重名与自包含。
 - 在内容区右键打开自定义 `.context-menu`：**Cut / Copy / Paste**、**Copy Path / Copy Relative Path**、**Reveal in VS Code Explorer**、**New Folder**。右键未选中条目时 Cut/Copy 与 Copy Path/Copy Relative Path 只作用于该条目；右键已选中条目或空白处作用于整个选择。Copy Path 输出可粘进终端的原生绝对路径，Copy Relative Path 相对当前根目录；多选时按视图顺序每行一个。Paste 的目标是右键的文件夹/分组，空白处为当前根目录。菜单支持 Esc、上下键、点击外部/滚动/失焦关闭，禁用项（空剪贴板的 Paste、多选时的 Reveal）不参与键盘焦点。
 - 文件名/文件夹名是可选文本：mousedown 落在名称上时临时把卡片 `draggable` 设为 false，让浏览器进行文本选择；从缩略图/图标拖动仍然移动条目。选中文本后 `Ctrl/Cmd+C` 走浏览器默认复制，不经过条目剪贴板。
 - recursive 的文件夹栏单击展开/折叠、双击进入该文件夹；工具栏 Expand All / Collapse All 只在该模式显示。
-- 工具栏：Up、Refresh、可编辑路径框（显示完整路径，单击进入编辑，Enter 跳转、Esc 取消）、搜索框（`Ctrl/Cmd+F` 聚焦，按名称子串过滤完整模型，Esc 清空）、删除、grid/list/recursive 切换、排序下拉与升降序箭头；列表表头可点击排序。
+- 工具栏：Up、Refresh、可编辑路径框（显示完整路径，单击进入编辑，Enter 跳转、Esc 取消）、搜索框（`Ctrl/Cmd+F` 聚焦，按名称子串过滤完整模型，Esc 清空）、删除、grid/list/recursive 切换、排序下拉与升降序箭头；列表表头可点击排序。选择信息始终显示 `N selected, X folders, Y files`（未选择时为文件夹/文件数，搜索时为匹配数）；这里的计数是当前视图/搜索结果的数量，不是选中项的构成。
 - 路径框的 pending 用自增 `requestId` 关联请求，只有带回相同 id 的 `responseView` / `responseError` 才结束它；IME 组合输入期间（`isComposing` / keyCode 229）的 Enter/Escape 直接忽略。
 - Loading 状态由 `renderLoading()` 统一计算：`gScanLoading || gOperationBusy || gPathPending`。后台 `responseMetadata` 的 `done` 只清扫描 loading，不会提前隐藏删除/移动/跳转的进度。
 - 卡片里的文件名最多显示两行（`-webkit-line-clamp`），完整名称在悬停 metadata tooltip 的第一行；`.filename` 必须是 `flex: 0 0 auto`，否则固定高度的卡片在竖长图片下会把文件名压扁裁切。
