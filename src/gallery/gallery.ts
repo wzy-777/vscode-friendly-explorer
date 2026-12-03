@@ -511,6 +511,13 @@ class GalleryWebview {
 				await this.revealItem(message.itemId, webview);
 				break;
 
+			case "POST.gallery.copyPaths":
+				await this.copyPaths(
+					Array.isArray(message.ids) ? message.ids : [],
+					message.relative === true,
+				);
+				break;
+
 			case "POST.gallery.refresh":
 				reporter.sendTelemetryEvent(`${telemetryPrefix}.refresh`);
 				// Let an in-flight user navigation finish first instead of
@@ -1373,8 +1380,10 @@ class GalleryWebview {
 		}
 
 		// in the recursive view a group header is a drop target; ignore images
-		// that already live in that folder
-		items = items.filter(item => path.posix.dirname(item.uri.path) !== target.uri.path);
+		// that already live in that folder. getParentFolderPath() matches the
+		// group URI normalization (a drive root is "/c:/", dirname is "/c:").
+		items = items.filter(item =>
+			utils.getParentFolderPath(item.uri.path) !== target.uri.path);
 		if (items.length === 0) { this.postError(webview); return; }
 		const itemIds = new Set(items.map(item => item.id));
 
@@ -1700,6 +1709,79 @@ class GalleryWebview {
 			this.showError(error);
 			this.postError(webview);
 		}
+	}
+
+	/**
+	 * Resolve ids against the view the webview is currently showing.
+	 * itemById/groupById are rebuilt whenever a view is posted, so a Copy Path
+	 * during a grid <-> recursive rescan still resolves the old (displayed)
+	 * listing even though this.viewMode already points at the new mode.
+	 */
+	private resolveDisplayedItems(ids: unknown[]): TItem[] {
+		const items: TItem[] = [];
+		const seen = new Set<string>();
+		for (const id of ids) {
+			if (typeof id !== "string" || seen.has(id)) { continue; }
+			seen.add(id);
+			const item = this.itemById.get(id);
+			if (item) {
+				items.push({
+					id,
+					kind: "isImage" in item ? (item.isImage ? "image" : "file") : "folder",
+					name: item.name,
+					uri: item.uri,
+				});
+				continue;
+			}
+			const group = this.groupById.get(id)?.group;
+			if (group) {
+				items.push({ id, kind: "folder", name: group.name, uri: group.uri });
+			}
+		}
+		return items;
+	}
+
+	/**
+	 * Copy absolute or root-relative native paths to the system clipboard.
+	 * Multi-selections copy one path per line, in the view order the webview
+	 * sent.
+	 */
+	private async copyPaths(ids: unknown[], relative: boolean) {
+		const items = this.resolveDisplayedItems(ids);
+		if (items.length === 0) {
+			// Do not postError here: it would clear the loading state of a
+			// rescan that happens to be in flight.
+			vscode.window.setStatusBarMessage(
+				"Friendly File Explorer: The selected item is no longer available",
+				3000,
+			);
+			return;
+		}
+
+		const paths = items.map(item => relative
+			? utils.getRelativePath(this.rootUri, item.uri)
+			: utils.getAbsolutePath(item.uri));
+		try {
+			await vscode.env.clipboard.writeText(paths.join("\n"));
+		} catch (error) {
+			this.showError(error);
+			return;
+		}
+
+		const folderCount = items.filter(item => item.kind === "folder").length;
+		reporter.sendTelemetryEvent("gallery.messageListener.copyPaths", {
+			"relative": relative.toString(),
+		}, {
+			"itemCount": items.length,
+			"folderCount": folderCount,
+			"fileCount": items.length - folderCount,
+		});
+		vscode.window.setStatusBarMessage(
+			items.length === 1
+				? `Friendly File Explorer: Copied ${relative ? "relative path" : "path"}`
+				: `Friendly File Explorer: Copied ${items.length} ${relative ? "relative paths" : "paths"}`,
+			3000,
+		);
 	}
 
 	/** Create a folder in the current root or inside the right-clicked folder. */

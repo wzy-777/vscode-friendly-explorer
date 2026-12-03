@@ -166,6 +166,39 @@ function hostIsWindows() {
 	return typeof process !== 'undefined' && process.platform === 'win32';
 }
 
+/**
+ * Native absolute path for pasting into a terminal. `fsPath` decodes
+ * percent-escapes and uses the host's separators, so a remote extension host
+ * yields the path that exists on that machine (POSIX, Windows drive, or UNC).
+ */
+export function getAbsolutePath(uri: vscode.Uri) {
+	if (uri.scheme !== 'file') { return getDisplayPath(uri); }
+	const fsPath = uri.fsPath;
+	// A bare "c:" is drive-relative, not the drive root: Uri.fsPath drops the
+	// trailing separator for URIs such as file:///c: (which can come from a
+	// dirname() of a file directly under a drive root).
+	return hostIsWindows() && /^[a-zA-Z]:$/.test(fsPath) ? `${fsPath}\\` : fsPath;
+}
+
+/**
+ * Native path of `uri` relative to the gallery's current `rootUri` ("." for the
+ * root itself). Windows file URIs use backslashes, matching VS Code's
+ * "Copy Relative Path". Items outside the root fall back to an absolute path.
+ */
+export function getRelativePath(rootUri: vscode.Uri, uri: vscode.Uri) {
+	if (!isEqualOrParentUri(uri, rootUri)) { return getAbsolutePath(uri); }
+	const windows = uri.scheme === 'file' && hostIsWindows();
+	const native = (value: vscode.Uri) => {
+		const valuePath = value.scheme === 'file' ? value.fsPath : value.path;
+		// Windows fsPath separates segments with "\"; on POSIX (and virtual
+		// schemes) "\" is a legal filename character and must be preserved.
+		return windows ? valuePath.replace(/\\/g, '/') : valuePath;
+	};
+	const relative = relativeFolderLabel(native(rootUri), native(uri), windows);
+	if (!relative) { return '.'; }
+	return windows ? relative.replace(/\//g, '\\') : relative;
+}
+
 /** Whether `uri` lives on the host's Windows file system (and needs Windows name rules). */
 export function isWindowsFileUri(uri: vscode.Uri) {
 	return uri.scheme === 'file' && hostIsWindows();
@@ -223,9 +256,12 @@ export function isEqualOrParentUri(uri: vscode.Uri, parent: vscode.Uri) {
 		return uriFsPath === parentFsPath || uriFsPath.startsWith(parentFsPath + '\\');
 	}
 
-	const parentPath = parent.path.replace(/[\\/]+$/, '');
+	// URI paths are separated by "/" only. A backslash is a legal filename
+	// character on POSIX, so trimming it here would misjudge folders whose
+	// name ends with one.
+	const parentPath = parent.path.replace(/\/+$/, '');
 	if (!parentPath) { return true; }
-	const uriPath = uri.path.replace(/[\\/]+$/, '');
+	const uriPath = uri.path.replace(/\/+$/, '');
 	return uriPath === parentPath || uriPath.startsWith(parentPath + '/');
 }
 
@@ -233,6 +269,16 @@ function normalizePosixPath(input: string) {
 	const normalized = path.posix.normalize(input);
 	// Keep a trailing slash on drive roots ("/c:") so Uri.path stays `file:///c:/`.
 	return /^\/[a-zA-Z]:$/.test(normalized) ? normalized + '/' : normalized;
+}
+
+/**
+ * The containing folder path of `filePath`, normalized the same way group
+ * URIs are built. In particular a drive root stays "/c:/" instead of the
+ * drive-relative "/c". Shared by readRecursiveGroups() and the move/reuse
+ * checks that compare folder paths.
+ */
+export function getParentFolderPath(filePath: string) {
+	return normalizePosixPath(path.posix.dirname(filePath));
 }
 
 /**
@@ -516,8 +562,11 @@ export async function readRecursiveGroups(
 	const groups = new Map<string, TImageGroup>();
 
 	for (const fileUri of fileUris) {
+		// getParentFolderPath() keeps the trailing slash on a drive root:
+		// dirname("/c:/notes.png") is "/c:", and Uri.fsPath would turn that
+		// into the drive-relative "c:" instead of the drive root "c:\".
 		const folderUri = fileUri.with({
-			path: path.posix.dirname(fileUri.path),
+			path: getParentFolderPath(fileUri.path),
 			query: '',
 			fragment: '',
 		});
@@ -580,12 +629,20 @@ export function relativeFolderLabel(
 	const stripTrailingSlash = (value: string) => value.replace(/\/+$/, "");
 	const root = stripTrailingSlash(rootPath);
 	const folder = stripTrailingSlash(folderPath);
-	const comparableRoot = caseInsensitive ? root.toLowerCase() : root;
-	const comparableFolder = caseInsensitive ? folder.toLowerCase() : folder;
-	if (comparableFolder === comparableRoot) { return ""; }
-	const prefix = comparableRoot.endsWith("/") ? comparableRoot : `${comparableRoot}/`;
-	if (comparableFolder.startsWith(prefix)) {
-		return folder.slice(prefix.length);
+	// Compare segment by segment instead of lowercasing whole strings and
+	// slicing by the lowercased prefix length: toLowerCase() can change a
+	// string's length (e.g. "İ" becomes two code units), which used to cut
+	// characters off the relative path.
+	const rootSegments = root.split("/");
+	const folderSegments = folder.split("/");
+	const normalize = (segment: string) => caseInsensitive ? segment.toLowerCase() : segment;
+	let common = 0;
+	while (common < rootSegments.length && common < folderSegments.length
+		&& normalize(rootSegments[common]) === normalize(folderSegments[common])) {
+		common++;
+	}
+	if (common === rootSegments.length) {
+		return folderSegments.slice(common).join("/");
 	}
 	return path.posix.relative(root, folder);
 }

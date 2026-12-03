@@ -12,7 +12,7 @@
 ## 视图模型
 三种视图模式：
 - **grid / list**：当前文件夹的直接内容（`utils.readFolder()`，不递归）。子文件夹 + 所有文件；文件夹在前，按名称升序。
-- **recursive**：当前根目录下全部文件，用 `utils.readRecursiveGroups()`（`workspace.findFiles('**/*')`，显式传入 `utils.getScanExcludePatterns()` 合并后的 `files.exclude` + `search.exclude`；`findFiles` 默认不遵循 `search.exclude`/`.gitignore`）按文件夹分组，组按路径升序，可展开/折叠；组内文件按当前排序规则。空文件夹不会出现在分组里。
+- **recursive**：当前根目录下全部文件，用 `utils.readRecursiveGroups()`（`workspace.findFiles('**/*')`，显式传入 `utils.getScanExcludePatterns()` 合并后的 `files.exclude` + `search.exclude`；`findFiles` 默认不遵循 `search.exclude`/`.gitignore`）按文件夹分组，组按路径升序，可展开/折叠；组内文件按当前排序规则。空文件夹不会出现在分组里。分组 URI 的父目录路径由 `utils.getParentFolderPath()` 规范化（盘符根保持 `/c:/`，否则 `Uri.fsPath` 会退化成盘符相对的 `c:`）；`moveItems` 判断条目是否已在目标组内时复用同一函数，两边必须同步。
 - 每个文件条目带 `isImage`（由 `package.json` 的图片扩展名决定）：图片渲染缩略图，其他文件按扩展名映射到 `assets/file*.svg` 图标（`html_provider.ts` 的 `fileIconKey()`）。非图片条目只 stat、不生成缩略图 URL。
 - 文件按 `valueName`（name / ext / size / ctime / mtime）+ `ascending` 排序，并列时按名称升序。
 - `utils.readFolder()` 读取 `TFolder`（`uri` / `path` / `name` / `images[]` / `subfolders[]`，其中 `images[]` 现在包含所有文件条目）；`utils.readRecursiveGroups()` 读取 `TImageGroup[]`；类型定义在 `custom_typings`。
@@ -42,6 +42,7 @@
 - `cutItems` / `copyItems`：`{ ids: string[] }`；扩展端把 ID 解析成 URI 存入面板级剪贴板（跨导航/刷新有效）。`cutItems` 同时让前端把条目置灰；`copyItems` 不置灰。
 - `pasteItems`：`{ targetFolderId?: string }`；把剪贴板内容复制或移动到目标文件夹（缺省为当前根目录）。文件夹复制是递归的；粘贴前检查重名、剪贴板内重名和“目标位于源文件夹内部”，有冲突时整体中止。cut 粘贴后剪贴板只保留失败项。
 - `revealItem`：`{ itemId }`；执行 `revealInExplorer` 在 VS Code 资源管理器中选中该文件/文件夹。
+- `copyPaths`：`{ ids: string[], relative: boolean }`；把 ID 按 webview 当前展示的视图（`itemById` / `groupById`，与 `revealItem` 一致，避免 grid↔recursive 扫描期间 `viewMode` 已切换导致解析不全）解析成文件/文件夹（recursive 分组头也算文件夹）后写入系统剪贴板（`vscode.env.clipboard.writeText`），多条路径每行一个，按前端发来的完整模型顺序（含折叠分组里的已选项）。解析为空时只提示、不回 `responseError`（不能清掉进行中扫描的 Loading）。`relative: false` 用 `utils.getAbsolutePath()`（`file` URI 取 `uri.fsPath`，已解码百分号转义并使用宿主原生分隔符，Windows 盘符/UNC 与远程 Linux 都能直接粘进终端）；`relative: true` 用 `utils.getRelativePath()`，相对**当前画廊根目录**（不是工作区；根目录本身为 `.`），Windows 文件系统用反斜杠。
 - `moveItems`：`{ ids: string[], targetFolderId }`；扩展端并行检查重名后用 `workspace.fs.rename` 移动（同样有界并发）。recursive 模式下目标是分组文件夹，已在目标文件夹内的文件会被过滤。取消 / 早退时扩展端回 `responseError` 清除 Loading。
 
 扩展端 → 前端：
@@ -75,7 +76,7 @@
 - 单击选中；Ctrl/Cmd+Click 切换；Shift+Click 按完整模型顺序选区间（跨越未挂载的窗口也可以）；空白处拖拽框选（支持边缘自动滚动）；Ctrl/Cmd+A 全选；Esc 清除；Delete 删除；Enter 打开单个选中项。
 - 双击文件条目通过 `vscode.open` 打开（图片进入 Viewer，其他文件进入默认编辑器）；双击文件夹进入（grid/list）。
 - HTML5 拖拽：文件条目 `draggable`，拖到 `.folder-item`（grid/list 的子文件夹卡片，或 recursive 的 `.folder-bar`）上移动；自身/选中文件夹不能作为目标；扩展端再次校验重名与自包含。
-- 在内容区右键打开自定义 `.context-menu`：**Cut / Copy / Paste**、**Reveal in VS Code Explorer**、**New Folder**。右键未选中条目时 Cut/Copy 只作用于该条目；右键已选中条目或空白处作用于整个选择。Paste 的目标是右键的文件夹/分组，空白处为当前根目录。菜单支持 Esc、上下键、点击外部/滚动/失焦关闭，禁用项（空剪贴板的 Paste、多选时的 Reveal）不参与键盘焦点。
+- 在内容区右键打开自定义 `.context-menu`：**Cut / Copy / Paste**、**Copy Path / Copy Relative Path**、**Reveal in VS Code Explorer**、**New Folder**。右键未选中条目时 Cut/Copy 与 Copy Path/Copy Relative Path 只作用于该条目；右键已选中条目或空白处作用于整个选择。Copy Path 输出可粘进终端的原生绝对路径，Copy Relative Path 相对当前根目录；多选时按视图顺序每行一个。Paste 的目标是右键的文件夹/分组，空白处为当前根目录。菜单支持 Esc、上下键、点击外部/滚动/失焦关闭，禁用项（空剪贴板的 Paste、多选时的 Reveal）不参与键盘焦点。
 - 文件名/文件夹名是可选文本：mousedown 落在名称上时临时把卡片 `draggable` 设为 false，让浏览器进行文本选择；从缩略图/图标拖动仍然移动条目。选中文本后 `Ctrl/Cmd+C` 走浏览器默认复制，不经过条目剪贴板。
 - recursive 的文件夹栏单击展开/折叠、双击进入该文件夹；工具栏 Expand All / Collapse All 只在该模式显示。
 - 工具栏：Up、Refresh、可编辑路径框（显示完整路径，单击进入编辑，Enter 跳转、Esc 取消）、搜索框（`Ctrl/Cmd+F` 聚焦，按名称子串过滤完整模型，Esc 清空）、删除、grid/list/recursive 切换、排序下拉与升降序箭头；列表表头可点击排序。

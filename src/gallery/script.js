@@ -2043,6 +2043,39 @@ class EventListener {
 
 	/* ------------------------------ context menu ------------------------------ */
 
+	/**
+	 * Multi-item path copies follow view order, not the order items happened
+	 * to be selected. The complete model is used so a selection inside a
+	 * collapsed recursive group keeps its place. Ids outside the model
+	 * (recursive group headers) go last.
+	 */
+	static orderIdsForCopy(ids) {
+		if (ids.length === 0) { return []; }
+		const wanted = new Set(ids);
+		const ordered = [];
+		const collect = id => {
+			if (!wanted.delete(id)) { return false; }
+			ordered.push(id);
+			return wanted.size === 0;
+		};
+		if (gView && gView.viewMode === "recursive") {
+			outer: for (const group of gView.groups) {
+				for (const id of group.imageIds) {
+					if (collect(id)) { break outer; }
+				}
+			}
+		} else if (gView) {
+			for (const id of gFlatIds) {
+				if (collect(id)) { break; }
+			}
+		}
+		// Ids outside the model (recursive group headers) keep their click order.
+		if (wanted.size > 0) {
+			for (const id of ids) { collect(id); }
+		}
+		return ordered;
+	}
+
 	static onContentContextMenu(event) {
 		event.preventDefault();
 		const folderItem = event.target.closest(".folder-item[data-kind='folder']");
@@ -2070,6 +2103,7 @@ class EventListener {
 		const revealId = contextId !== undefined
 			? contextId
 			: (gSelection.size === 1 ? [...gSelection][0] : undefined);
+		const copyIds = EventListener.orderIdsForCopy(ids);
 
 		showContextMenu(event.clientX, event.clientY, [
 			{
@@ -2086,6 +2120,17 @@ class EventListener {
 				label: "Paste",
 				disabled: gClipboard.count === 0 || gOperationBusy,
 				action: () => EventListener.pasteItems(targetFolderId),
+			},
+			{ separator: true },
+			{
+				label: "Copy Path",
+				disabled: copyIds.length === 0,
+				action: () => EventListener.copyPaths(copyIds, false),
+			},
+			{
+				label: "Copy Relative Path",
+				disabled: copyIds.length === 0,
+				action: () => EventListener.copyPaths(copyIds, true),
 			},
 			{ separator: true },
 			{
@@ -2125,6 +2170,15 @@ class EventListener {
 		vscode.postMessage({
 			command: "POST.gallery.revealItem",
 			itemId,
+		});
+	}
+
+	static copyPaths(ids, relative) {
+		if (!Array.isArray(ids) || ids.length === 0) { return; }
+		vscode.postMessage({
+			command: "POST.gallery.copyPaths",
+			ids,
+			relative: relative === true,
 		});
 	}
 

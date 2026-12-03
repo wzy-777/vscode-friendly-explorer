@@ -14,6 +14,7 @@ VS Code's built-in Explorer is optimized for source code, and the built-in image
 - **Manage files in place**: `Ctrl/Cmd+Click`, `Shift+Click`, a drag selection rectangle, `Ctrl/Cmd+A`; drag items onto a folder to move them; delete with confirmation; right-click to create a **New Folder**.
 - **Cut / Copy / Paste**: right-click a file, folder, or multi-selection → **Cut** / **Copy**, then right-click the destination folder (or a recursive group header) → **Paste**. Folder copies and moves are recursive. Conflicts abort with a message, and a folder cannot be pasted into itself. Cut items are dimmed until pasted.
 - **Reveal in Explorer**: right-click an item and choose **Reveal in VS Code Explorer** to select it in VS Code's built-in Explorer.
+- **Copy paths**: right-click an item or selection → **Copy Path** for native absolute paths ready to paste into a terminal (including remote / SSH hosts), or **Copy Relative Path** for paths relative to the folder currently open in the gallery. Multi-selections copy one path per line in view order.
 - **Copy file names**: drag across a displayed file or folder name to select the text, then press `Ctrl/Cmd+C`.
 - **Three views**: Grid and List show the current folder; Recursive groups every file under the current folder by sub-folder, with collapsible sections and Expand All / Collapse All.
 - **Sortable list**: Name, Size, Type, Date modified, and Date created, ascending or descending.
@@ -47,6 +48,7 @@ The gallery opens the workspace folder; use the path bar or the Up button to mov
 - **Move**: drag selected items onto a sub-folder card, or onto a folder header in Recursive view. Name conflicts are checked before anything moves.
 - **Cut / Copy / Paste**: right-click an item (or a selection) → **Cut** or **Copy**; right-click the destination folder / group header (or empty space for the current folder) → **Paste**. Existing names are never overwritten; paste aborts with a message instead. Clipboard contents survive navigation and refresh within the panel.
 - **Reveal**: right-click an item → **Reveal in VS Code Explorer** to select it in VS Code's Explorer.
+- **Copy paths**: right-click an item (or a selection) → **Copy Path** for the native absolute path, or **Copy Relative Path** for a path relative to the current gallery folder (`.` for the folder itself). On Windows, relative paths use backslashes; absolute paths work directly in a terminal on the machine hosting the files. Multiple items are copied one per line in view order.
 - **Copy a name**: drag across a displayed file or folder name and use `Ctrl/Cmd+C`. (Dragging from a name selects text; drag from the thumbnail or icon to move the item.)
 - **Delete**: use the toolbar button or the `Delete` key, with a confirmation dialog. Local file systems use the system Trash / Recycle Bin where supported; remote and virtual file systems delete permanently.
 - **New Folder**: right-click the content area (or a folder / group header) and choose **New Folder**. The name is validated against the target file system.

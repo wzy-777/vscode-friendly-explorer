@@ -235,6 +235,27 @@
                 "isMeasurement": true
             }
         },
+        "wzy-777.friendly-explorer/gallery.messageListener.copyPaths": {
+            "relative": {
+                "classification": "SystemMetaData",
+                "purpose": "FeatureInsight"
+            },
+            "itemCount": {
+                "classification": "SystemMetaData",
+                "purpose": "FeatureInsight",
+                "isMeasurement": true
+            },
+            "folderCount": {
+                "classification": "SystemMetaData",
+                "purpose": "FeatureInsight",
+                "isMeasurement": true
+            },
+            "fileCount": {
+                "classification": "SystemMetaData",
+                "purpose": "FeatureInsight",
+                "isMeasurement": true
+            }
+        },
         "wzy-777.friendly-explorer/gallery.messageListener.pasteItems": {
             "isCut": {
                 "classification": "SystemMetaData",

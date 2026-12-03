@@ -1,5 +1,9 @@
 # Change Log
 
+## [Unreleased]
+### Added
+- **Copy Path** and **Copy Relative Path** in the context menu. **Copy Path** copies the native absolute path (`C:\…`, `\\server\share\…`, or the remote host's POSIX path), ready to paste into a terminal. **Copy Relative Path** copies the path relative to the folder currently open in the gallery (`.` for the folder itself), using backslashes on Windows. Multi-selections copy one path per line in view order.
+
 ## [1.6.0] - 2026-12-02
 ### Added
 - A search box in the toolbar (`Ctrl/Cmd+F` to focus). It filters the complete listing by file name — including files that are offscreen — and shows the match count. `Esc` clears it. In Recursive view, a matching folder label keeps that group's files; otherwise only matching file names remain. Search is cleared when navigating to another folder and preserved across sort/refresh/view switches.

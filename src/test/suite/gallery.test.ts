@@ -1,8 +1,16 @@
+import os from 'os';
+import path from 'path';
 import vscode from 'vscode';
 import { assert } from 'chai';
 
 import CustomSorter from '../../gallery/sorter';
-import { relativeFolderLabel } from '../../utils';
+import {
+	getAbsolutePath,
+	getParentFolderPath,
+	getRelativePath,
+	isEqualOrParentUri,
+	relativeFolderLabel,
+} from '../../utils';
 import { TImage, TImageGroup, TSubfolder } from 'custom_typings';
 
 function image(name: string, overrides: Partial<TImage> = {}): TImage {
@@ -190,5 +198,76 @@ suite('wzy-777.friendly-explorer: Gallery Test Suite', () => {
 			relativeFolderLabel('/home/user/demo', '/home/user/demo2/train', false),
 			'../demo2/train',
 		);
+	});
+
+	test('relativeFolderLabel(): lowercasing that changes length must not truncate', () => {
+		// "İ".toLowerCase() is two code units; slicing by the lowercased prefix
+		// length used to drop the leading character of the relative path.
+		assert.strictEqual(
+			relativeFolderLabel('/C:/Users/İbrahim/Photos', '/C:/Users/İbrahim/Photos/photo.png', true),
+			'photo.png',
+		);
+	});
+
+	test('getAbsolutePath(): native file-system path with decoded characters', () => {
+		const folder = vscode.Uri.file(path.join(os.tmpdir(), 'fexp root'));
+		const file = vscode.Uri.joinPath(folder, 'a b.png');
+
+		assert.strictEqual(getAbsolutePath(file), file.fsPath);
+		assert.isTrue(getAbsolutePath(file).endsWith(path.join('fexp root', 'a b.png')));
+	});
+
+	test('getAbsolutePath(): a bare drive letter is made the drive root', () => {
+		if (process.platform !== 'win32') { return; }
+		// Uri.fsPath for file:///c: is "c:", which is drive-relative in cmd.exe.
+		assert.strictEqual(getAbsolutePath(vscode.Uri.parse('file:///c:')), 'c:\\');
+	});
+
+	test('getRelativePath(): relative to the gallery root', () => {
+		const root = vscode.Uri.file(path.join(os.tmpdir(), 'fexp-root'));
+		const child = vscode.Uri.joinPath(root, 'sub', 'a b.png');
+
+		assert.strictEqual(getRelativePath(root, child), path.join('sub', 'a b.png'));
+		// The root itself has no shorter relative form.
+		assert.strictEqual(getRelativePath(root, root), '.');
+	});
+
+	test('getRelativePath(): items outside the root fall back to an absolute path', () => {
+		const root = vscode.Uri.file(path.join(os.tmpdir(), 'fexp-root'));
+		const other = vscode.Uri.file(path.join(os.tmpdir(), 'fexp-other', 'a.png'));
+
+		assert.strictEqual(getRelativePath(root, other), getAbsolutePath(other));
+	});
+
+	test('getRelativePath(): POSIX filenames may contain literal backslashes', () => {
+		if (process.platform === 'win32') { return; }
+		const root = vscode.Uri.file(path.join(os.tmpdir(), 'fexp-root'));
+		const child = vscode.Uri.joinPath(root, 'a\\b.png');
+
+		assert.strictEqual(getRelativePath(root, child), 'a\\b.png');
+	});
+
+	test('getRelativePath(): POSIX root ending in a literal backslash', () => {
+		if (process.platform === 'win32') { return; }
+		const root = vscode.Uri.file(path.join(os.tmpdir(), 'fexp-root\\'));
+		const child = root.with({ path: `${root.path}/a.png` });
+
+		assert.strictEqual(getRelativePath(root, child), 'a.png');
+		assert.strictEqual(getRelativePath(root, root), '.');
+	});
+
+	test('getParentFolderPath(): drive roots keep their trailing slash', () => {
+		assert.strictEqual(getParentFolderPath('/d:/a.png'), '/d:/');
+		assert.strictEqual(getParentFolderPath('/d:/sub/a.png'), '/d:/sub');
+		assert.strictEqual(getParentFolderPath('/home/me/a.png'), '/home/me');
+		assert.strictEqual(getParentFolderPath('/a.png'), '/');
+	});
+
+	test('isEqualOrParentUri(): a backslash is not a path separator', () => {
+		const root = vscode.Uri.parse('memfs:/data/photos\\');
+		const child = vscode.Uri.parse('memfs:/data/photos\\/a.png');
+
+		assert.isTrue(isEqualOrParentUri(child, root));
+		assert.isFalse(isEqualOrParentUri(vscode.Uri.parse('memfs:/data/other/a.png'), root));
 	});
 });
