@@ -14,7 +14,7 @@
    - **搜索**：工具栏搜索框（`Ctrl/Cmd+F`）按名称子串过滤完整模型，扩展端过滤后发送新的 `responseView`；搜索仍走同一套虚拟滚动。导航到别的目录会清空搜索。
    - 在内容区右键可打开自定义上下文菜单，用 **New Folder** 在当前文件夹或右键的文件夹/分组里创建文件夹（`utils.validateFolderName()` 校验、自动避开重名）。
    - 多选（Ctrl/Cmd+Click、Shift+Click、框选、Ctrl/Cmd+A）后可以删除；在 grid/list 中拖到子文件夹、在 recursive 中拖到文件夹标题即可移动。
-   - 右键菜单提供 **Cut / Copy / Paste**（面板级 URI 剪贴板，文件与文件夹都支持，文件夹递归复制；粘贴前检查重名、剪贴板内重名和“目标位于源文件夹内部”）、**Copy Path / Copy Relative Path**（`POST.gallery.copyPaths`；绝对路径用 `utils.getAbsolutePath()`，`file` URI 取 `uri.fsPath`、其他 scheme 用 `getDisplayPath()`；相对路径用 `utils.getRelativePath()`，相对当前画廊根目录、根为 `.`，Windows 用反斜杠，越界回退绝对路径；多选按视图顺序每行一个）以及 **Reveal in VS Code Explorer**（`revealInExplorer`）。展示的文件名/文件夹名是可选文本，可 `Ctrl/Cmd+C` 复制。
+   - 右键菜单提供 **Cut / Copy / Paste**（面板级 URI 剪贴板，文件与文件夹都支持，文件夹递归复制；粘贴前检查重名、剪贴板内重名和“目标位于源文件夹内部”）、**Copy Path / Copy Relative Path**（`POST.gallery.copyPaths`；绝对路径用 `utils.getAbsolutePath()`，`file` URI 取 `uri.fsPath`、其他 scheme 用 `getDisplayPath()`；相对路径用 `utils.getRelativePath()`，相对当前画廊根目录、根为 `.`，Windows 用反斜杠，越界回退绝对路径；多选按视图顺序每行一个）以及 **Reveal in VS Code Explorer**（`revealInExplorer`）。`Ctrl/Cmd+X` / `Ctrl/Cmd+C` / `Ctrl/Cmd+V` 是同一组操作的键盘入口（粘贴目标是当前根目录，扩展端会先等待进行中的导航提交）；展示的文件名/文件夹名是可选文本，拖选名称文本时 `Ctrl/Cmd+C` 复制文本，`Ctrl/Cmd+X` 仍剪切条目。
    - 文件操作全部通过 `vscode.workspace.fs`（删除 / `rename` 移动），因而兼容远程文件系统。
 2. **Viewer**（`src/viewer/viewer.ts`）：`CustomReadonlyEditorProvider`，viewType `fexp.viewer`，接管 `package.json` selector 匹配的图片扩展名。
 

@@ -68,7 +68,11 @@ let gPathRequestId = 0;
 let gPathOriginal = "";
 let gScanLoading = false;
 let gOperationBusy = false;
+/** A keyboard paste is waiting for/executing against the extension. */
+let gPastePending = false;
 let gContextMenuElement = null;
+/** Snapshot of the open menu's Cut/Copy ids and Paste target. */
+let gContextMenuTargets = null;
 let gSearchTimer = null;
 let gSearchComposing = false;
 let gRenderRaf = 0;
@@ -146,6 +150,7 @@ function trimCache(cache, limit, isActive) {
 /* ------------------------------ context menu ------------------------------ */
 
 function hideContextMenu() {
+	gContextMenuTargets = null;
 	if (!gContextMenuElement) { return; }
 	const element = gContextMenuElement;
 	gContextMenuElement = null;
@@ -297,6 +302,10 @@ function initMessageListeners() {
 			case "POST.gallery.clipboardState":
 				DOMManager.applyClipboardState(message);
 				break;
+			case "POST.gallery.pasteDone":
+				gPastePending = false;
+				DOMManager.endOperation();
+				break;
 			case "POST.gallery.responseItems":
 				DOMManager.applyItems(message);
 				break;
@@ -398,7 +407,7 @@ class DOMManager {
 	static renderLoading() {
 		const status = document.querySelector(".toolbar .loading-status");
 		if (!status) { return; }
-		status.hidden = !(gScanLoading || gOperationBusy || gPathPending);
+		status.hidden = !(gScanLoading || gOperationBusy || gPastePending || gPathPending);
 	}
 
 	static setLoading(loading) {
@@ -1337,6 +1346,7 @@ class DOMManager {
 		gPathEditing = false;
 		element.removeAttribute("contenteditable");
 		element.classList.remove("editing");
+		EventListener.clearTextSelection();
 		if (revert) { element.textContent = DOMManager.pathDisplayText(); }
 	}
 
@@ -1516,11 +1526,39 @@ class EventListener {
 
 	/* ------------------------------ selection ------------------------------ */
 
+	/** Drop a leftover native text selection before an item-selection gesture. */
+	static clearTextSelection() {
+		const selection = window.getSelection();
+		if (selection) { selection.removeAllRanges(); }
+	}
+
+	/**
+	 * Whether a native selection sits entirely on selectable text (a file /
+	 * folder name, or the idle path bar), rather than being a leftover or
+	 * spanning other nodes. Only then does Ctrl/Cmd+C stay with the browser.
+	 */
+	static selectionIsCopyableText(selection) {
+		if (!selection) { return false; }
+		return EventListener.nodeIsCopyableText(selection.anchorNode)
+			&& EventListener.nodeIsCopyableText(selection.focusNode);
+	}
+
+	static nodeIsCopyableText(node) {
+		if (!node) { return false; }
+		const element = node.nodeType === 1 ? node : node.parentElement;
+		return !!(element && element.closest
+			&& element.closest(".filename, .item-name, .list-row .col-name, .current-path"));
+	}
+
 	static onContentClick(event) {
 		if (Date.now() < gSuppressClickUntil) {
 			gSuppressClickUntil = 0;
 			return;
 		}
+		// Selecting items is not a text gesture: drop any native selection left
+		// behind by a rename-free name drag, path-box edit or Shift+Click so
+		// Ctrl/Cmd+C acts on the items instead of stale text.
+		EventListener.clearTextSelection();
 		if (event.target.closest(".folder-bar")) { return; }
 		const item = event.target.closest(".gallery-item");
 		if (!item) {
@@ -1693,6 +1731,22 @@ class EventListener {
 		if (!name) { return; }
 		const card = name.closest(".gallery-item");
 		if (!card || card.draggable === false) { return; }
+		if (event.shiftKey) {
+			// Shift+Click is a range-selection gesture. Keep a small jitter from
+			// dragging the file, but do not treat the press as a text drag: the
+			// click must still apply the range selection.
+			card.draggable = false;
+			const restoreDraggable = () => {
+				card.draggable = true;
+				window.removeEventListener("mouseup", restoreDraggable);
+				window.removeEventListener("mousedown", restoreDraggable, true);
+				window.removeEventListener("blur", restoreDraggable);
+			};
+			window.addEventListener("mouseup", restoreDraggable);
+			window.addEventListener("mousedown", restoreDraggable, true);
+			window.addEventListener("blur", restoreDraggable);
+			return;
+		}
 		card.draggable = false;
 		const startX = event.clientX;
 		const startY = event.clientY;
@@ -1732,6 +1786,9 @@ class EventListener {
 	}
 
 	static startMarquee(event, card) {
+		// A marquee selects items, not text; a previous name selection must not
+		// hijack the next Ctrl/Cmd+C.
+		EventListener.clearTextSelection();
 		const additive = event.ctrlKey || event.metaKey;
 		if (!additive) {
 			DOMManager.setSelection(new Set());
@@ -1906,8 +1963,7 @@ class EventListener {
 	static selectAll() {
 		// Drop any native text selection (file names / the path box) so only
 		// the item selection is highlighted after Ctrl/Cmd+A.
-		const textSelection = window.getSelection();
-		if (textSelection) { textSelection.removeAllRanges(); }
+		EventListener.clearTextSelection();
 		DOMManager.setSelection(new Set(DOMManager.getItemOrder()));
 		gAnchorId = null;
 	}
@@ -1915,6 +1971,9 @@ class EventListener {
 	/* ------------------------------ drag & drop ------------------------------ */
 
 	static onDragStart(event) {
+		// Dragging items is an item-selection gesture; a name text selection
+		// left over from a previous drag must not hijack the next Ctrl/Cmd+C.
+		EventListener.clearTextSelection();
 		// A marquee started inside a card disabled its drag, but guard against
 		// a dragstart slipping through before the browser honors draggable.
 		if (gMarquee) {
@@ -2230,8 +2289,13 @@ class EventListener {
 			},
 			{
 				label: "Paste",
-				disabled: gClipboard.count === 0 || gOperationBusy,
-				action: () => EventListener.pasteItems(targetFolderId),
+				disabled: gClipboard.count === 0 || gOperationBusy || gPastePending,
+				// An empty-space menu has no explicit target: wait for an
+				// in-flight navigation just like the keyboard shortcut.
+				action: () => EventListener.pasteItems(
+					targetFolderId,
+					targetFolderId === undefined,
+				),
 			},
 			{ separator: true },
 			{
@@ -2256,24 +2320,39 @@ class EventListener {
 				action: () => EventListener.createFolder(targetFolderId),
 			},
 		]);
+		// Keyboard Cut/Copy/Paste while this menu is open acts on what the menu
+		// shows (the right-clicked item/folder), not the background selection.
+		gContextMenuTargets = { ids, targetFolderId };
 	}
 
 	static cutItems(ids) {
 		if (!Array.isArray(ids) || ids.length === 0) { return; }
+		// Optimistic count so an immediate Ctrl/Cmd+V does not race the
+		// asynchronous clipboardState round-trip (the host may be remote), and
+		// optimistic dimming so a Cut has immediate visual feedback.
+		gClipboard = { count: ids.length, isCut: true };
+		DOMManager.applyClipboardState({ count: ids.length, isCut: true, ids });
 		vscode.postMessage({ command: "POST.gallery.cutItems", ids });
 	}
 
 	static copyItems(ids) {
 		if (!Array.isArray(ids) || ids.length === 0) { return; }
+		gClipboard = { count: ids.length, isCut: false };
+		// A Copy replaces any previous Cut, so clear the dimmed state now.
+		DOMManager.applyClipboardState({ count: ids.length, isCut: false, ids: [] });
 		vscode.postMessage({ command: "POST.gallery.copyItems", ids });
 	}
 
-	static pasteItems(targetFolderId) {
-		if (gOperationBusy) { return; }
+	static pasteItems(targetFolderId, settleNavigation = false) {
+		if (gOperationBusy || gPastePending) { return; }
 		DOMManager.beginOperation();
+		if (settleNavigation === true) { gPastePending = true; }
 		vscode.postMessage({
 			command: "POST.gallery.pasteItems",
 			targetFolderId,
+			// Keyboard paste has no explicit target; the extension waits for
+			// an in-flight navigation to commit before using the current root.
+			settleNavigation: settleNavigation === true,
 		});
 	}
 
@@ -2333,6 +2412,9 @@ class EventListener {
 	}
 
 	static onPathBlur() {
+		// Dragging across the idle path text creates a native selection without
+		// entering edit mode; drop it so it cannot hijack Ctrl/Cmd+C later.
+		EventListener.clearTextSelection();
 		if (!gPathEditing) { return; }
 		DOMManager.endPathEdit(true);
 	}
@@ -2406,6 +2488,79 @@ class EventListener {
 			event.preventDefault();
 			EventListener.selectAll();
 			return;
+		}
+		// Cut / Copy / Paste mirror the context menu. Text fields keep the
+		// browser's native clipboard handling, and a native text selection
+		// (a dragged-over file name) keeps the native copy so its text still
+		// reaches the system clipboard.
+		if ((event.ctrlKey || event.metaKey) && !event.shiftKey && !event.altKey) {
+			// Trust the typed character when it is a Latin letter (Dvorak /
+			// Workman users get the key they actually pressed) and use the
+			// physical code only for non-Latin layouts, where Ctrl+C reports a
+			// Cyrillic/Greek/Hebrew character but is still the copy shortcut.
+			const typedKey = (event.key || "").toLowerCase();
+			const latinLetter = typedKey.length === 1
+				&& typedKey >= "a" && typedKey <= "z";
+			const clipboardKey = latinLetter ? typedKey
+				: event.code === "KeyX" ? "x"
+				: event.code === "KeyC" ? "c"
+				: event.code === "KeyV" ? "v"
+				: "";
+			if (clipboardKey === "x" || clipboardKey === "c" || clipboardKey === "v") {
+				const inTextField = target && (target.isContentEditable
+					|| (target.closest && target.closest("input, textarea")));
+				if (!inTextField) {
+					// Auto-repeat would fire a second paste once the first one
+					// finishes and clears gOperationBusy.
+					if (event.repeat) {
+						event.stopPropagation();
+						event.preventDefault();
+						return;
+					}
+					// Keyboard shortcuts act on what an open menu shows (the
+					// right-clicked item/folder), so capture its targets before
+					// any text-selection bail-out and before dismissing it.
+					const menuTargets = gContextMenuElement ? gContextMenuTargets : null;
+					const textSelection = window.getSelection();
+					const hasTextSelection = textSelection
+						&& !textSelection.isCollapsed
+						&& textSelection.toString().length > 0;
+					// Outside a menu, Ctrl+C yields to a copyable text selection:
+					// copying a name is the documented text gesture, while a
+					// native cut of non-editable text does nothing (Ctrl+X
+					// always cuts items). With a menu open, the shortcut follows
+					// the menu's snapshot instead.
+					if (!menuTargets && clipboardKey === "c" && hasTextSelection
+						&& EventListener.selectionIsCopyableText(textSelection)) {
+						return;
+					}
+					// VS Code's webview host forwards keydown to the workbench;
+					// stop the bubble so its clipboard commands do not run on
+					// top of ours (same reason as Ctrl/Cmd+A).
+					event.stopPropagation();
+					event.preventDefault();
+					if (gContextMenuElement) { hideContextMenu(); }
+					if (clipboardKey === "x") {
+						const ids = menuTargets ? menuTargets.ids : [...gSelection];
+						if (ids.length > 0) { EventListener.cutItems(ids); }
+					} else if (clipboardKey === "c") {
+						const ids = menuTargets ? menuTargets.ids : [...gSelection];
+						if (ids.length > 0) { EventListener.copyItems(ids); }
+					} else if (gClipboard.count > 0 && !gOperationBusy && !gPastePending) {
+						// Without an explicit folder target, paste into the
+						// folder currently open in the gallery. The extension
+						// waits for an in-flight navigation before resolving
+						// that root, so a mid-scan paste still lands in the
+						// folder the user navigated to. A menu opened on empty
+						// space has no target and takes the same path.
+						const pasteTarget = menuTargets
+							? menuTargets.targetFolderId
+							: undefined;
+						EventListener.pasteItems(pasteTarget, pasteTarget === undefined);
+					}
+					return;
+				}
+			}
 		}
 		if (target && target.closest
 			&& target.closest("button, a, input, select, textarea, .current-path, [contenteditable='true']")) {

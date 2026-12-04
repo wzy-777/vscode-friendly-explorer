@@ -1,5 +1,9 @@
 # Change Log
 
+## [Unreleased]
+### Added
+- Keyboard clipboard shortcuts in the gallery: `Ctrl/Cmd+X` cuts and `Ctrl/Cmd+C` copies the current selection, and `Ctrl/Cmd+V` pastes into the folder currently open. They match the context-menu **Cut / Copy / Paste** actions and work when focus is on a toolbar button or the idle path box. The search box and an edited path keep the browser's native clipboard behavior, and `Ctrl/Cmd+C` still copies selected file-name text while a text selection exists.
+
 ## [1.6.1] - 2026-12-03
 ### Added
 - **Copy Path** and **Copy Relative Path** in the context menu. **Copy Path** copies the native absolute path (`C:\…`, `\\server\share\…`, or the remote host's POSIX path), ready to paste into a terminal. **Copy Relative Path** copies the path relative to the folder currently open in the gallery (`.` for the folder itself), using backslashes on Windows. Multi-selections copy one path per line in view order.

@@ -507,9 +507,31 @@ class GalleryWebview {
 				this.setClipboard(Array.isArray(message.ids) ? message.ids : [], false, webview);
 				break;
 
-			case "POST.gallery.pasteItems":
-				await this.pasteClipboard(message.targetFolderId, webview);
+			case "POST.gallery.pasteItems": {
+				// A paste with no explicit folder target (keyboard, or a menu
+				// opened on empty space) waits for an in-flight navigation to
+				// commit before using rootUri; otherwise it lands in the folder
+				// the user just left. A menu with an explicit folder target
+				// must not wait: after the navigation commits that id no longer
+				// resolves against the new listing.
+				const clipboard = this.clipboard;
+				if (message.settleNavigation === true) {
+					await this.navigationQueue;
+					if (this.disposed) { return; }
+				}
+				try {
+					// Apply the clipboard captured when Paste was pressed, not
+					// one a Cut/Copy during the wait may have replaced it with.
+					await this.pasteClipboard(message.targetFolderId, webview, clipboard);
+				} finally {
+					// Clear the webview's keyboard-paste busy state even when
+					// the paste was rejected or aborted.
+					if (!this.disposed) {
+						webview.postMessage({ command: "POST.gallery.pasteDone" });
+					}
+				}
 				break;
+			}
 
 			case "POST.gallery.revealItem":
 				await this.revealItem(message.itemId, webview);
@@ -1532,14 +1554,13 @@ class GalleryWebview {
 		}
 	}
 
-	/** Resolve ids from the active view to clipboard entries with stable URIs. */
+	/** Resolve ids from the displayed listings to clipboard entries with stable URIs. */
 	private resolveClipboardItems(ids: unknown[]): TClipboardItem[] {
 		const idSet = new Set(ids.filter((id): id is string => typeof id === "string"));
 		const items: TClipboardItem[] = [];
 		const seen = new Set<string>();
-
-		for (const image of this.getActiveImages()) {
-			if (!idSet.has(image.id) || seen.has(image.id)) { continue; }
+		const addImage = (image: TImage) => {
+			if (!idSet.has(image.id) || seen.has(image.id)) { return; }
 			seen.add(image.id);
 			items.push({
 				id: image.id,
@@ -1547,21 +1568,29 @@ class GalleryWebview {
 				kind: image.isImage ? "image" : "file",
 				uri: image.uri,
 			});
-		}
+		};
+		const addFolder = (folder: { id: string, name: string, uri: vscode.Uri }) => {
+			if (!idSet.has(folder.id) || seen.has(folder.id)) { return; }
+			seen.add(folder.id);
+			items.push({ id: folder.id, name: folder.name, kind: "folder", uri: folder.uri });
+		};
 
+		// Search both listings. The active mode comes first so its entry kind
+		// wins, and the other mode is a fallback for a view switch that has
+		// changed this.viewMode before the listings were rescanned (the webview
+		// still shows and selects items from the old mode). Ids are URI hashes,
+		// so the same entry is deduped by `seen`.
 		if (this.viewMode === "recursive") {
+			for (const image of this.recursiveGroups.flatMap(group => group.images)) { addImage(image); }
 			// Group headers are folder entries; selecting one cuts/copies the folder.
-			for (const group of this.recursiveGroups) {
-				if (!idSet.has(group.id) || seen.has(group.id)) { continue; }
-				seen.add(group.id);
-				items.push({ id: group.id, name: group.name, kind: "folder", uri: group.uri });
-			}
-		} else if (this.contents) {
-			for (const folder of this.contents.subfolders) {
-				if (!idSet.has(folder.id) || seen.has(folder.id)) { continue; }
-				seen.add(folder.id);
-				items.push({ id: folder.id, name: folder.name, kind: "folder", uri: folder.uri });
-			}
+			for (const group of this.recursiveGroups) { addFolder(group); }
+			for (const image of this.contents?.images ?? []) { addImage(image); }
+			for (const folder of this.contents?.subfolders ?? []) { addFolder(folder); }
+		} else {
+			for (const image of this.contents?.images ?? []) { addImage(image); }
+			for (const folder of this.contents?.subfolders ?? []) { addFolder(folder); }
+			for (const image of this.recursiveGroups.flatMap(group => group.images)) { addImage(image); }
+			for (const group of this.recursiveGroups) { addFolder(group); }
 		}
 		return items;
 	}
@@ -1581,6 +1610,9 @@ class GalleryWebview {
 	private setClipboard(ids: unknown[], isCut: boolean, webview: vscode.Webview) {
 		const items = this.resolveClipboardItems(ids);
 		if (items.length === 0) {
+			// The webview sets its clipboard count optimistically; sync it back
+			// to the extension's real state when nothing could be resolved.
+			this.postClipboardState(webview);
 			this.postError(webview);
 			return;
 		}
@@ -1610,8 +1642,11 @@ class GalleryWebview {
 		return this.contents?.subfolders.find(folder => folder.id === targetFolderId)?.uri;
 	}
 
-	private async pasteClipboard(targetFolderId: unknown, webview: vscode.Webview) {
-		const clipboard = this.clipboard;
+	private async pasteClipboard(
+		targetFolderId: unknown,
+		webview: vscode.Webview,
+		clipboard: { items: TClipboardItem[], isCut: boolean } | undefined,
+	) {
 		if (!clipboard || clipboard.items.length === 0) {
 			this.postError(webview);
 			return;
@@ -1708,7 +1743,21 @@ class GalleryWebview {
 			);
 			const errors = results.filter((message): message is string => typeof message === "string");
 
-			if (isCut && this.clipboard === clipboard) {
+			// Compare contents by id/URI, not object identity or position: a Cut
+			// that re-selected the same items while this paste waited creates a
+			// new clipboard object, and re-sorting can change the resolved
+			// order. Either way those source URIs were just moved, so the
+			// clipboard must be cleared.
+			const snapshotIds = new Set(clipboard.items.map(item => item.id));
+			const clipboardStillMatches = this.clipboard !== undefined
+				&& this.clipboard.isCut === clipboard.isCut
+				&& this.clipboard.items.length === snapshotIds.size
+				&& this.clipboard.items.every(item =>
+					snapshotIds.has(item.id)
+					&& clipboard.items.some(other =>
+						other.id === item.id
+						&& other.uri.toString() === item.uri.toString()));
+			if (isCut && clipboardStillMatches) {
 				// Keep only items that failed, so the user can retry the paste.
 				const failedItems = usable
 					.filter((_, index) => typeof results[index] === "string")
