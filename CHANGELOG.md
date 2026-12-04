@@ -1,8 +1,9 @@
 # Change Log
 
-## [Unreleased]
+## [1.6.2] - 2026-12-04
 ### Added
 - Keyboard clipboard shortcuts in the gallery: `Ctrl/Cmd+X` cuts and `Ctrl/Cmd+C` copies the current selection, and `Ctrl/Cmd+V` pastes into the folder currently open. They match the context-menu **Cut / Copy / Paste** actions and work when focus is on a toolbar button or the idle path box. The search box and an edited path keep the browser's native clipboard behavior, and `Ctrl/Cmd+C` still copies selected file-name text while a text selection exists.
+- Cut items dim immediately, and a keyboard paste waits for an in-flight navigation to commit before it picks the target folder. The shortcuts also work on macOS (`Cmd`) and on non-Latin keyboard layouts.
 
 ## [1.6.1] - 2026-12-03
 ### Added
