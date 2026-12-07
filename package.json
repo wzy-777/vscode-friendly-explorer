@@ -98,6 +98,13 @@
 					"default": null,
 					"markdownDescription": "Variant collations for certain locales. Possible values include:\n- \"`compat`\" - Arabic\n- \"`dict`\" - Sinhala\n- \"`emoji`\" - root\n- \"`eor`\" - root\n- \"`phonebk`\" - German\n- \"`phonetic`\" - Lingala\n- \"`pinyin`\" - Chinese\n- \"`reformed`\" - Swedish\n- \"`stroke`\" - Chinese\n- \"`trad`\"\n- \"`zhuyin`\" - Chinese"
 				},
+				"fexp.fileOperationConcurrency": {
+					"type": "number",
+					"default": 16,
+					"minimum": 1,
+					"maximum": 32,
+					"markdownDescription": "Maximum number of parallel file operations for delete, move and paste. Values above 8 are capped for the OS Trash and non-local file systems. Raise it for many small files on high-latency file systems; lower it for slow disks."
+				},
 				"telemetry.fexp.isTelemetryEnabled": {
 					"type": "boolean",
 					"default": true,

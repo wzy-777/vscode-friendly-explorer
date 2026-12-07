@@ -205,6 +205,24 @@ export function isWindowsFileUri(uri: vscode.Uri) {
 }
 
 /**
+ * Whether a folder listing is a safe substitute for per-item `stat` conflict
+ * checks. macOS file systems commonly fold case and normalize Unicode, and
+ * virtual file systems have provider-specific semantics, so both keep the
+ * stat path. Linux compares names byte-for-byte; Windows is handled by
+ * `fileNameKey()`.
+ */
+export function canSnapshotFolderNames(folder: vscode.Uri) {
+	if (folder.scheme !== 'file') { return false; }
+	return typeof process !== 'undefined'
+		&& (process.platform === 'win32' || process.platform === 'linux');
+}
+
+/** Key used to compare an entry name on `folder` (Windows file systems ignore case). */
+export function fileNameKey(folder: vscode.Uri, name: string) {
+	return isWindowsFileUri(folder) ? name.toLowerCase() : name;
+}
+
+/**
  * The broadest resource root that lets the webview load `uri` (and anything the
  * gallery can navigate to below it) without changing `localResourceRoots`
  * later. Changing webview options at runtime makes VS Code reload the whole

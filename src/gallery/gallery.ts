@@ -94,8 +94,13 @@ const VISIBLE_STAT_CONCURRENCY = 16;
 const VISIBLE_STAT_BATCH_SIZE = 64;
 /** Upper bound on item HTML generated for one request (webview windows are much smaller). */
 const ITEM_PAGE_LIMIT = 1000;
-/** How many delete/rename requests run in parallel. Removes one RPC round-trip per item. */
-const FILE_OPERATION_CONCURRENCY = 8;
+/** Default delete/rename/copy parallelism; `fexp.fileOperationConcurrency` overrides it. */
+const FILE_OPERATION_CONCURRENCY = 16;
+const FILE_OPERATION_CONCURRENCY_MAX = 32;
+/** The OS Trash and non-local file systems can react badly to high parallelism. */
+const FILE_OPERATION_CONCURRENCY_SAFE = 8;
+/** Below this many items a name snapshot costs more than the stat calls it replaces. */
+const NAME_SNAPSHOT_MIN_ITEMS = 64;
 /** How long watcher events caused by our own delete/rename are ignored (ms). */
 const EXPECTED_WATCHER_EVENT_TTL = 5000;
 
@@ -1375,6 +1380,47 @@ class GalleryWebview {
 		return items;
 	}
 
+	/**
+	 * Parallelism for one delete/move/paste batch. The setting is clamped, and
+	 * capped for the OS Trash and non-local file systems where 16+ concurrent
+	 * shell/provider operations can be slower or fail.
+	 */
+	private getFileOperationConcurrency(uris: readonly vscode.Uri[], useTrash: boolean) {
+		const configured = vscode.workspace.getConfiguration('fexp', this.rootUri)
+			.get<number>('fileOperationConcurrency', FILE_OPERATION_CONCURRENCY);
+		const requested = typeof configured === 'number' && Number.isFinite(configured)
+			? Math.floor(configured)
+			: FILE_OPERATION_CONCURRENCY;
+		let limit = Math.max(1, Math.min(FILE_OPERATION_CONCURRENCY_MAX, requested));
+		if (useTrash || uris.some(uri => uri.scheme !== 'file')) {
+			limit = Math.min(limit, FILE_OPERATION_CONCURRENCY_SAFE);
+		}
+		return limit;
+	}
+
+	/**
+	 * Read a folder's entry names once so a large paste/move can check conflicts
+	 * without one stat round-trip per item. Returns undefined when a name
+	 * snapshot is not a safe substitute (macOS case folding/NFC-NFD, virtual file
+	 * systems, small batches, or readDirectory failure); callers then keep the
+	 * per-item stat path.
+	 */
+	private async getNameSnapshot(
+		target: vscode.Uri,
+		itemCount: number,
+		concurrency: number,
+	): Promise<{ names: Set<string>, key: (name: string) => string } | undefined> {
+		if (itemCount < Math.max(NAME_SNAPSHOT_MIN_ITEMS, concurrency * 2)) { return undefined; }
+		if (!utils.canSnapshotFolderNames(target)) { return undefined; }
+		const key = (name: string) => utils.fileNameKey(target, name);
+		try {
+			const entries = await vscode.workspace.fs.readDirectory(target);
+			return { names: new Set(entries.map(([name]) => key(name))), key };
+		} catch {
+			return undefined;
+		}
+	}
+
 	private async deleteItems(ids: unknown[], webview: vscode.Webview) {
 		const items = this.resolveItems(ids);
 		if (items.length === 0) { this.postError(webview); return; }
@@ -1423,9 +1469,13 @@ class GalleryWebview {
 
 		// Delete in parallel: every awaited request is a full round-trip to the
 		// file service (and to the remote host in SSH workspaces).
+		const operationLimit = this.getFileOperationConcurrency(
+			items.map(item => item.uri),
+			useTrash,
+		);
 		const results = await utils.mapConcurrent(
 			items,
-			FILE_OPERATION_CONCURRENCY,
+			operationLimit,
 			async (item) => {
 				this.expectWatcherChange(item.uri, item.kind === "folder", "delete");
 				try {
@@ -1492,11 +1542,23 @@ class GalleryWebview {
 				destinations.set(key, item.name);
 			}
 		}
+		const operationLimit = this.getFileOperationConcurrency(
+			[...items.map(item => item.uri), target.uri],
+			false,
+		);
+		// One directory read replaces one stat round-trip per item for large
+		// batches; small batches keep the cheaper per-item stat.
+		const existingNames = await this.getNameSnapshot(target.uri, items.length, operationLimit);
 		const conflictChecks = await utils.mapConcurrent(
 			items,
-			FILE_OPERATION_CONCURRENCY,
+			operationLimit,
 			async (item) => {
 				if (duplicateNames.has(item.name)) { return item.name; }
+				if (existingNames) {
+					return existingNames.names.has(existingNames.key(item.name))
+						? item.name // destination already exists
+						: undefined; // destination is free
+				}
 				const destination = vscode.Uri.joinPath(target.uri, item.name);
 				try {
 					await vscode.workspace.fs.stat(destination);
@@ -1519,7 +1581,7 @@ class GalleryWebview {
 
 		const results = await utils.mapConcurrent(
 			items,
-			FILE_OPERATION_CONCURRENCY,
+			operationLimit,
 			async (item) => {
 				const destination = vscode.Uri.joinPath(target.uri, item.name);
 				this.expectWatcherChange(item.uri, item.kind === "folder", "delete");
@@ -1673,11 +1735,21 @@ class GalleryWebview {
 			// Readme.md as the same destination; case-sensitive dedupe would
 			// let two concurrent operations race and one overwrite the other.
 			const caseInsensitive = utils.isWindowsFileUri(target);
+			const operationLimit = this.getFileOperationConcurrency(
+				[...clipboard.items.map(item => item.uri), target],
+				false,
+			);
 			// Bound the preflight like the operations themselves: a large
 			// multi-selection must not issue one stat round-trip at a time.
+			// For large batches one directory read replaces the whole stat wave.
+			const existingNames = await this.getNameSnapshot(
+				target,
+				clipboard.items.length,
+				operationLimit,
+			);
 			const checks = await utils.mapConcurrent(
 				clipboard.items,
-				FILE_OPERATION_CONCURRENCY,
+				operationLimit,
 				async item => {
 					// Copying/moving a folder into itself or one of its
 					// descendants would recurse forever or destroy the source.
@@ -1691,6 +1763,11 @@ class GalleryWebview {
 						return { conflict: `${item.name} (duplicate name)` };
 					}
 					destinations.add(key);
+					if (existingNames) {
+						return existingNames.names.has(existingNames.key(item.name))
+							? { conflict: item.name }
+							: { item, destination };
+					}
 					try {
 						await vscode.workspace.fs.stat(destination);
 						return { conflict: item.name };
@@ -1717,7 +1794,7 @@ class GalleryWebview {
 
 			const results = await utils.mapConcurrent(
 				usable,
-				FILE_OPERATION_CONCURRENCY,
+				operationLimit,
 				async ({ item, destination }) => {
 					try {
 						if (isCut) {

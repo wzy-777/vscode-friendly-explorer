@@ -66,6 +66,7 @@ All other files are still listed and open in their normal editor. Recursive view
 
 ## Settings
 
+- `fexp.fileOperationConcurrency` — maximum parallel file operations for delete, move, and paste (default 16, clamped to 1–32; the OS Trash and non-local file systems are capped at 8). Raise it for many small files on high-latency file systems.
 - `sorting.byPathOptions.*` — locale matching, case, numeric, and punctuation rules used by name sorting.
 - `telemetry.fexp.isTelemetryEnabled` — opt out of telemetry. See [`telemetry.json`](telemetry.json) for the events.
 

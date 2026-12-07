@@ -161,6 +161,19 @@ suite('wzy-777.friendly-explorer: Extension Test Suite', () => {
 		}
 	});
 
+	test('utils name snapshot helpers stay on the safe side', () => {
+		const fileUri = vscode.Uri.file(process.platform === 'win32' ? 'C:\\tmp' : '/tmp');
+		assert.strictEqual(
+			utils.canSnapshotFolderNames(fileUri),
+			process.platform === 'win32' || process.platform === 'linux',
+		);
+		assert.isFalse(utils.canSnapshotFolderNames(vscode.Uri.parse('untitled:/tmp')));
+		assert.strictEqual(
+			utils.fileNameKey(fileUri, 'README.md'),
+			process.platform === 'win32' ? 'readme.md' : 'README.md',
+		);
+	});
+
 	test('utils.mapConcurrent() preserves order and bounds concurrency', async () => {
 		let active = 0;
 		let peak = 0;
