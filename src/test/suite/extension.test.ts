@@ -1,7 +1,11 @@
 import vscode from 'vscode';
 import { assert } from 'chai';
+import * as fs from 'fs';
+import * as os from 'os';
+import * as path from 'path';
 
 import * as utils from '../../utils';
+import { canUseFastFileOperations, fastCopyFile, fastRename } from '../../node_fs';
 
 suite('wzy-777.friendly-explorer: Extension Test Suite', () => {
 	vscode.window.showInformationMessage('Start all tests.');
@@ -186,5 +190,24 @@ suite('wzy-777.friendly-explorer: Extension Test Suite', () => {
 		});
 		assert.deepEqual(results, [2, 4, 6, 8, 10, 12]);
 		assert.isAtMost(peak, 2);
+	});
+
+	test('node_fs fast copy/rename stays local and never overwrites', async () => {
+		const dir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'fexp-fast-'));
+		try {
+			const source = vscode.Uri.file(path.join(dir, 'source.txt'));
+			const copy = vscode.Uri.file(path.join(dir, 'copy.txt'));
+			const moved = vscode.Uri.file(path.join(dir, 'moved.txt'));
+			await fs.promises.writeFile(source.fsPath, 'hello');
+
+			assert.isTrue(await canUseFastFileOperations(vscode.Uri.file(dir)));
+			assert.isTrue(await fastCopyFile(source, copy));
+			assert.strictEqual(await fs.promises.readFile(copy.fsPath, 'utf8'), 'hello');
+			assert.isTrue(await fastRename(source, moved));
+			assert.isFalse(await fastRename(moved, copy), 'destination exists');
+			assert.strictEqual(await fs.promises.readFile(moved.fsPath, 'utf8'), 'hello');
+		} finally {
+			await fs.promises.rm(dir, { recursive: true, force: true });
+		}
 	});
 });

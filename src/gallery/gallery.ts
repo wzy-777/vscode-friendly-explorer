@@ -5,6 +5,7 @@ import { TImage, TImageGroup, TFolder, TSortValue, TSubfolder, TViewMode } from 
 import CustomSorter from './sorter';
 import HTMLProvider from '../html_provider';
 import { reporter } from '../telemetry';
+import { canUseFastFileOperations, fastCopyFile, fastRename } from '../node_fs';
 
 export let disposable: vscode.Disposable;
 
@@ -1579,6 +1580,7 @@ class GalleryWebview {
 			return;
 		}
 
+		const useFastPath = await canUseFastFileOperations(target.uri);
 		const results = await utils.mapConcurrent(
 			items,
 			operationLimit,
@@ -1589,7 +1591,10 @@ class GalleryWebview {
 				// creates below it should still trigger a refresh.
 				this.expectWatcherChange(destination, item.kind === "folder", "create", false);
 				try {
-					await vscode.workspace.fs.rename(item.uri, destination, { overwrite: false });
+					const moved = useFastPath && (await fastRename(item.uri, destination));
+					if (!moved) {
+						await vscode.workspace.fs.rename(item.uri, destination, { overwrite: false });
+					}
 					return undefined;
 				} catch (error) {
 					return `${item.name}: ${error instanceof Error ? error.message : String(error)}`;
@@ -1792,6 +1797,7 @@ class GalleryWebview {
 				return;
 			}
 
+			const useFastPath = await canUseFastFileOperations(target);
 			const results = await utils.mapConcurrent(
 				usable,
 				operationLimit,
@@ -1800,7 +1806,10 @@ class GalleryWebview {
 						if (isCut) {
 							this.expectWatcherChange(item.uri, item.kind === "folder", "delete");
 							this.expectWatcherChange(destination, item.kind === "folder", "create", false);
-							await vscode.workspace.fs.rename(item.uri, destination, { overwrite: false });
+							const moved = useFastPath && (await fastRename(item.uri, destination));
+							if (!moved) {
+								await vscode.workspace.fs.rename(item.uri, destination, { overwrite: false });
+							}
 						} else {
 							// A folder copy creates descendants; suppress their watcher
 							// creates too, then refresh explicitly.
@@ -1810,7 +1819,11 @@ class GalleryWebview {
 								"create",
 								item.kind === "folder",
 							);
-							await vscode.workspace.fs.copy(item.uri, destination, { overwrite: false });
+							const copied = useFastPath && item.kind !== "folder"
+								&& (await fastCopyFile(item.uri, destination));
+							if (!copied) {
+								await vscode.workspace.fs.copy(item.uri, destination, { overwrite: false });
+							}
 						}
 						return undefined;
 					} catch (error) {

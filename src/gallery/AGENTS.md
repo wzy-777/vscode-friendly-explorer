@@ -44,6 +44,7 @@
 - `revealItem`：`{ itemId }`；执行 `revealInExplorer` 在 VS Code 资源管理器中选中该文件/文件夹。
 - `copyPaths`：`{ ids: string[], relative: boolean }`；把 ID 按 webview 当前展示的视图（`itemById` / `groupById`，与 `revealItem` 一致，避免 grid↔recursive 扫描期间 `viewMode` 已切换导致解析不全）解析成文件/文件夹（recursive 分组头也算文件夹）后写入系统剪贴板（`vscode.env.clipboard.writeText`），多条路径每行一个，按前端发来的完整模型顺序（含折叠分组里的已选项）。解析为空时只提示、不回 `responseError`（不能清掉进行中扫描的 Loading）。`relative: false` 用 `utils.getAbsolutePath()`（`file` URI 取 `uri.fsPath`，已解码百分号转义并使用宿主原生分隔符，Windows 盘符/UNC 与远程 Linux 都能直接粘进终端）；`relative: true` 用 `utils.getRelativePath()`，相对**当前画廊根目录**（不是工作区；根目录本身为 `.`），Windows 文件系统用反斜杠。
 - `moveItems`：`{ ids: string[], targetFolderId }`；扩展端并行检查重名后用 `workspace.fs.rename` 移动（同样有界并发；批量 ≥64 时重名预检改用一次 `readDirectory` 快照）。recursive 模式下目标是分组文件夹，已在目标文件夹内的文件会被过滤。取消 / 早退时扩展端回 `responseError` 清除 Loading。
+- **`file:` 快路径**：移动/剪切的 rename 与普通文件的 copy 在 `canUseFastFileOperations()` 探针确认 `workspace.fs` 与 Node fs 看到同一资源时（本地窗口或远端扩展宿主），改走 `fs.promises.rename()` / `fs.promises.copyFile(COPYFILE_EXCL)`，绕过每项文件服务的 RPC。目标已存在、跨盘（EXDEV）、权限错误、文件夹/符号链接/特殊文件、虚拟 FS 或探针失败时回退 `workspace.fs`。快路径不触发 `workspace.onDidCreateFiles` 等 FileService 事件，本扩展依赖 watcher + 显式 refresh。
 
 扩展端 → 前端：
 - `responseView`：`content` 为 JSON 字符串，包含 `generation`（用于丢弃过期消息）、`revision`（每次视图变化自增，用于丢弃过期的分页响应）、`root { name, path, displayPath, canGoUp }`、`missing`（当前根目录已不存在）、`viewMode`、`sort`、`query`、可选的 `pathRequestId`（仅由 `navigateToPath` 触发的响应携带），以及：
