@@ -2,7 +2,7 @@
 	"name": "friendly-explorer",
 	"displayName": "Friendly File Explorer",
 	"description": "A Windows Explorer-style file manager for VS Code with image thumbnails, file-type icons, grid/list/recursive views, and move/delete/New Folder — built for remote and SSH development.",
-	"version": "1.6.2",
+	"version": "1.6.3",
 	"publisher": "wzy-777",
 	"repository": {
 		"type": "git",

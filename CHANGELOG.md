@@ -1,5 +1,10 @@
 # Change Log
 
+## [1.6.3] - 2026-12-07
+### Performance
+- Deleting, moving and pasting many items is faster: file operations now run at a higher default parallelism (16), configurable with `fexp.fileOperationConcurrency`; the OS Trash and non-local file systems stay capped at 8.
+- Large paste/move batches (64+ items on a local Windows or Linux file system) now detect destination conflicts with a single directory read instead of one `stat` per item, removing an entire round-trip wave. macOS and virtual file systems keep the per-item check.
+
 ## [1.6.2] - 2026-12-04
 ### Added
 - Keyboard clipboard shortcuts in the gallery: `Ctrl/Cmd+X` cuts and `Ctrl/Cmd+C` copies the current selection, and `Ctrl/Cmd+V` pastes into the folder currently open. They match the context-menu **Cut / Copy / Paste** actions and work when focus is on a toolbar button or the idle path box. The search box and an edited path keep the browser's native clipboard behavior, and `Ctrl/Cmd+C` still copies selected file-name text while a text selection exists.
