@@ -73,6 +73,10 @@ All other files are still listed and open in their normal editor. Recursive view
 - `sorting.byPathOptions.*` — locale matching, case, numeric, and punctuation rules used by name sorting.
 - `telemetry.fexp.isTelemetryEnabled` — opt out of telemetry. See [`telemetry.json`](telemetry.json) for the events.
 
+## Display language
+
+The extension follows VS Code's display language. A Chinese (`zh-cn`) translation is bundled for the gallery, context menus, dialogs, status messages, the image viewer title, and every settings description. Install the Chinese (Simplified) language pack and switch with **Configure Display Language**; other display languages fall back to English. There is no extension-specific language setting.
+
 ## Like this work?
 
 - ⭐ Star the project on [GitHub](https://github.com/wzy-777/vscode-friendly-explorer) or rate it on the [Marketplace](https://marketplace.visualstudio.com/items?itemName=wzy-777.friendly-explorer&ssr=false#review-details).

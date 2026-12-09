@@ -1,6 +1,7 @@
 import path from 'path';
 import vscode from 'vscode';
 import crypto from 'crypto';
+import { t } from './i18n';
 import { TImage, TImageGroup, TSubfolder, TFolder } from 'custom_typings';
 
 export let packageJSON: any; // global variable
@@ -10,7 +11,7 @@ export function readPackageJSON(context: vscode.ExtensionContext) {
 
 export function getCwd() {
 	if (!vscode.workspace.workspaceFolders) {
-		let message = "Friendly File Explorer: Working folder not found, open a folder and try again";
+		let message = t('utils.error.workingFolderNotFound');
 		vscode.window.showErrorMessage(message);
 		return '';
 	}
@@ -364,16 +365,16 @@ export function resolveFolderPath(rootUri: vscode.Uri, input: string): vscode.Ur
  */
 export function validateFolderName(value: string, windowsRules = hostIsWindows()) {
 	const name = value.trim();
-	if (!name) { return "Name must not be empty"; }
-	if (name === "." || name === "..") { return "Invalid name"; }
-	if (/[\\/]/.test(name)) { return "Name must not contain path separators"; }
-	if (/[\u0000-\u001f]/.test(name)) { return "Name must not contain control characters"; }
+	if (!name) { return t('utils.error.nameEmpty'); }
+	if (name === "." || name === "..") { return t('utils.error.nameInvalid'); }
+	if (/[\\/]/.test(name)) { return t('utils.error.namePathSeparators'); }
+	if (/[\u0000-\u001f]/.test(name)) { return t('utils.error.nameControlChars'); }
 
 	if (windowsRules) {
-		if (/[<>:"|?*]/.test(name)) { return 'Name must not contain < > : " | ? *'; }
-		if (/[. ]$/.test(name)) { return "Name must not end with a space or dot"; }
+		if (/[<>:"|?*]/.test(name)) { return t('utils.error.nameWindowsChars'); }
+		if (/[. ]$/.test(name)) { return t('utils.error.nameTrailing'); }
 		if (/^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\..*)?$/i.test(name)) {
-			return "That name is reserved on Windows";
+			return t('utils.error.nameReserved');
 		}
 	}
 	return undefined;

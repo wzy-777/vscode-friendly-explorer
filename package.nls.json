@@ -1,0 +1,16 @@
+{
+	"displayName": "Friendly File Explorer",
+	"description": "A Windows Explorer-style file manager for VS Code with image thumbnails, file-type icons, grid/list/recursive views, and move/delete/New Folder — built for remote and SSH development.",
+	"configuration.title": "Friendly File Explorer",
+	"command.openGallery.title": "Open Friendly Explorer",
+	"command.openGallery.category": "Friendly File Explorer",
+	"customEditor.viewer.displayName": "Viewer (Friendly File Explorer)",
+	"config.sorting.byPathOptions.localeMatcher.description": "The locale matching algorithm to use. Possible values are \"`lookup`\" and \"`best fit`\".",
+	"config.sorting.byPathOptions.sensitivity.description": "Which differences in the strings should be taken into account. Possible values are:\n- \"`base`\": Only strings that differ in base letters compare as unequal. Examples: a ≠ b, a = á, a = A.\n- \"`accent`\": Only strings that differ in base letters or accents compare as unequal. Examples: a ≠ b, a ≠ á, a = A.\n- \"`case`\": Only strings that differ in base letters or case compare as unequal. Examples: a ≠ b, a = á, a ≠ A.\n- \"`variant`\": All strings compare as unequal.",
+	"config.sorting.byPathOptions.ignorePunctuation.description": "Whether punctuation should be ignored.",
+	"config.sorting.byPathOptions.numeric.description": "Whether numeric collation should be used, such that \"`img1.jpg`\" > \"`img2.jpg`\" > \"`img10.jpg`\", instead of \"`img1.jpg`\" > \"`img10.jpg`\" > \"`img2.jpg`\".",
+	"config.sorting.byPathOptions.caseFirst.description": "Whether upper case or lower case should sort first. Possible values are \"`upper`\", \"`lower`\" or \"`false`\" (use the locale's default).",
+	"config.sorting.byPathOptions.collation.description": "Variant collations for certain locales. Possible values include:\n- \"`compat`\" - Arabic\n- \"`dict`\" - Sinhala\n- \"`emoji`\" - root\n- \"`eor`\" - root\n- \"`phonebk`\" - German\n- \"`phonetic`\" - Lingala\n- \"`pinyin`\" - Chinese\n- \"`reformed`\" - Swedish\n- \"`stroke`\" - Chinese\n- \"`trad`\"\n- \"`zhuyin`\" - Chinese",
+	"config.fexp.fileOperationConcurrency.description": "Maximum number of parallel file operations for delete, move and paste. Values above 8 are capped for the OS Trash and non-local file systems. Raise it for many small files on high-latency file systems; lower it for slow disks.",
+	"config.telemetry.fexp.isTelemetryEnabled.description": "Enable / disable telemetry of this extension. If any of the global telemetry settings, including `telemetryLevel`, `isTelemetryEnabled`, `onDidChangeTelemetryEnabled`, rejects telemetry, this setting will be treated as `false`, i.e. this extension will not send any telemetry."
+}

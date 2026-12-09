@@ -1,5 +1,24 @@
 const vscode = acquireVsCodeApi();
 
+/* ------------------------------ localization ------------------------------ */
+
+// The extension injects the active message table into the page (HTMLProvider);
+// webviews cannot import src/i18n.ts directly.
+const I18N = window.__FEXP_I18N__ || {};
+const FEXP_LOCALE = window.__FEXP_LOCALE__ || "en-US";
+const IS_ZH = FEXP_LOCALE.toLowerCase().startsWith("zh");
+const LIST_SEPARATOR = IS_ZH ? "、" : ", ";
+
+function tr(key, ...args) {
+	let text = I18N[key];
+	if (typeof text !== "string") { text = key; }
+	if (args.length === 0) { return text; }
+	return args.reduce(
+		(message, value, index) => message.split(`{${index}}`).join(String(value)),
+		text,
+	);
+}
+
 /* ------------------------------ layout constants ------------------------------ */
 
 // These must match src/gallery/style.css (grid-auto-rows, gap, padding, list row height).
@@ -19,8 +38,7 @@ const ITEM_META_CACHE_LIMIT = 5000;
 const GROUP_BAR_CACHE_LIMIT = 1000;
 const TOOLBAR_HEIGHT = 52;
 const LIST_HEADER_HEIGHT = 30;
-const MISSING_FOLDER_TEXT =
-	"This folder no longer exists. Use Up to open its parent, or Refresh to try again.";
+const MISSING_FOLDER_TEXT = tr("webview.empty.missingFolder");
 
 /* ------------------------------ state ------------------------------ */
 
@@ -82,7 +100,7 @@ let gCutIds = new Set();
 
 const isMac = /Mac|iPhone|iPad|iPod/.test(navigator.platform || navigator.userAgent);
 
-const galleryDateFormatter = new Intl.DateTimeFormat(undefined, {
+const galleryDateFormatter = new Intl.DateTimeFormat(FEXP_LOCALE, {
 	year: "numeric",
 	month: "2-digit",
 	day: "2-digit",
@@ -888,8 +906,8 @@ class DOMManager {
 		const total = gFlatIds.length;
 		if (total === 0) {
 			DOMManager.showEmpty(contentElement, gView.query
-				? `No matches for "${gView.query}".`
-				: "No files or subfolders found in this folder.");
+				? tr("webview.empty.noMatches", gView.query)
+				: tr("webview.empty.noFiles"));
 			return;
 		}
 		DOMManager.clearEmpty(contentElement);
@@ -1003,8 +1021,8 @@ class DOMManager {
 		}
 		if (!gView.groups || gView.groups.length === 0) {
 			DOMManager.showEmpty(contentElement, gView.query
-				? `No matches for "${gView.query}".`
-				: "No files found in this folder tree.");
+				? tr("webview.empty.noMatches", gView.query)
+				: tr("webview.empty.noFilesTree"));
 			return;
 		}
 		DOMManager.clearEmpty(contentElement);
@@ -1239,21 +1257,36 @@ class DOMManager {
 			if (selectedCount > 0) {
 				// Keep the view's totals visible while items are selected.
 				selectionInfo.textContent = [
-					`${selectedCount} selected`,
-					`${counts.folders} folder${counts.folders === 1 ? "" : "s"}`,
-					`${counts.images} file${counts.images === 1 ? "" : "s"}`,
-				].join(", ");
+					tr("webview.status.selected", selectedCount),
+					tr(
+						counts.folders === 1 ? "webview.status.folderOne" : "webview.status.folderOther",
+						counts.folders,
+					),
+					tr(
+						counts.images === 1 ? "webview.status.fileOne" : "webview.status.fileOther",
+						counts.images,
+					),
+				].join(LIST_SEPARATOR);
 			} else if (gView && gView.query) {
 				// In recursive view the "folders" are group headers, not matches.
 				const total = gViewMode === "recursive"
 					? counts.images
 					: counts.folders + counts.images;
-				selectionInfo.textContent = `${total} match${total === 1 ? "" : "es"}`;
+				selectionInfo.textContent = tr(
+					total === 1 ? "webview.status.matchOne" : "webview.status.matchOther",
+					total,
+				);
 			} else {
 				selectionInfo.textContent = [
-					`${counts.folders} folder${counts.folders === 1 ? "" : "s"}`,
-					`${counts.images} file${counts.images === 1 ? "" : "s"}`,
-				].join(", ");
+					tr(
+						counts.folders === 1 ? "webview.status.folderOne" : "webview.status.folderOther",
+						counts.folders,
+					),
+					tr(
+						counts.images === 1 ? "webview.status.fileOne" : "webview.status.fileOther",
+						counts.images,
+					),
+				].join(LIST_SEPARATOR);
 			}
 		}
 		const deleteButton = document.querySelector(".toolbar .delete-button");
@@ -1359,8 +1392,8 @@ class DOMManager {
 		if (!element) { return; }
 		const text = DOMManager.pathDisplayText();
 		element.title = text
-			? `${text}\nClick to edit the folder path`
-			: "Click to edit the folder path";
+			? `${text}\n${tr("webview.path.clickToEdit")}`
+			: tr("webview.path.clickToEdit");
 		if (gPathEditing || gPathPending) { return; }
 		if (element.textContent !== text) { element.textContent = text; }
 	}
@@ -2164,7 +2197,10 @@ class EventListener {
 		// The card may clamp long names to two lines; the hover text always
 		// shows the complete file/folder name.
 		const lines = name ? [name, ""] : [];
-		const typeLine = `Type: ${isFolder ? "Folder" : (data.ext || "—")}`;
+		const typeLine = tr(
+			"webview.meta.type",
+			isFolder ? tr("webview.meta.folder") : (data.ext || "—"),
+		);
 		// Read the dimensions cached by the image observer instead of
 		// naturalWidth/naturalHeight: while the thumbnail is still loading (or
 		// has failed) those report the placeholder's 150x150 / 0x0 size.
@@ -2174,7 +2210,7 @@ class EventListener {
 
 		let sizeString;
 		if (!data.size || data.size <= 0) {
-			sizeString = "0 bytes";
+			sizeString = tr("webview.meta.zeroBytes");
 		} else {
 			const power = Math.floor(Math.log(data.size) / Math.log(1024));
 			const unit = ["bytes", "kB", "MB", "GB", "TB", "PB"][power] || "bytes";
@@ -2185,11 +2221,11 @@ class EventListener {
 		// "0 bytes / 1970" values before the first stat batch arrives.
 		if (!data.size && !data.mtime && !data.ctime) {
 			if (naturalSize) {
-				lines.push(`Dimensions: ${naturalSize}`);
+				lines.push(tr("webview.meta.dimensions", naturalSize));
 			}
 			lines.push(typeLine);
 			if (isFolder && data.path) {
-				lines.push(`Location: ${data.path}`);
+				lines.push(tr("webview.meta.location", data.path));
 			}
 			return lines.join("\n");
 		}
@@ -2202,22 +2238,30 @@ class EventListener {
 			minute: "2-digit",
 			second: "2-digit",
 		};
-		const modified = new Date(data.mtime).toLocaleString("en-US", dateOptions);
-		const created = new Date(data.ctime).toLocaleString("en-US", dateOptions);
+		const modified = new Date(data.mtime).toLocaleString(FEXP_LOCALE, dateOptions);
+		const created = new Date(data.ctime).toLocaleString(FEXP_LOCALE, dateOptions);
 
 		if (isFolder) {
 			lines.push(typeLine);
 			if (data.path) {
-				lines.push(`Location: ${data.path}`);
+				lines.push(tr("webview.meta.location", data.path));
 			}
-			lines.push(`Modified: ${modified}`, `Created: ${created}`);
+			lines.push(
+				tr("webview.meta.modified", modified),
+				tr("webview.meta.created", created),
+			);
 			return lines.join("\n");
 		}
 
 		if (naturalSize) {
-			lines.push(`Dimensions: ${naturalSize}`);
+			lines.push(tr("webview.meta.dimensions", naturalSize));
 		}
-		lines.push(typeLine, `Size: ${sizeString}`, `Modified: ${modified}`, `Created: ${created}`);
+		lines.push(
+			typeLine,
+			tr("webview.meta.size", sizeString),
+			tr("webview.meta.modified", modified),
+			tr("webview.meta.created", created),
+		);
 		return lines.join("\n");
 	}
 
@@ -2370,17 +2414,17 @@ class EventListener {
 
 		showContextMenu(event.clientX, event.clientY, [
 			{
-				label: "Cut",
+				label: tr("webview.menu.cut"),
 				disabled: ids.length === 0,
 				action: () => EventListener.cutItems(ids),
 			},
 			{
-				label: "Copy",
+				label: tr("webview.menu.copy"),
 				disabled: ids.length === 0,
 				action: () => EventListener.copyItems(ids),
 			},
 			{
-				label: "Paste",
+				label: tr("webview.menu.paste"),
 				disabled: gClipboard.count === 0 || gOperationBusy || gPastePending,
 				// An empty-space menu has no explicit target: wait for an
 				// in-flight navigation just like the keyboard shortcut.
@@ -2390,12 +2434,12 @@ class EventListener {
 				),
 			},
 			{
-				label: "Move to Folder…",
+				label: tr("webview.menu.moveToFolder"),
 				disabled: ids.length === 0 || gOperationBusy || gPastePending,
 				action: () => EventListener.moveToFolder(ids),
 			},
 			{
-				label: "Rename",
+				label: tr("webview.menu.rename"),
 				// Rename acts on one entry: the right-clicked item/folder, or
 				// the single selected item when the menu was opened on empty space.
 				disabled: revealId === undefined,
@@ -2403,24 +2447,24 @@ class EventListener {
 			},
 			{ separator: true },
 			{
-				label: "Copy Path",
+				label: tr("webview.menu.copyPath"),
 				disabled: copyIds.length === 0,
 				action: () => EventListener.copyPaths(copyIds, false),
 			},
 			{
-				label: "Copy Relative Path",
+				label: tr("webview.menu.copyRelativePath"),
 				disabled: copyIds.length === 0,
 				action: () => EventListener.copyPaths(copyIds, true),
 			},
 			{ separator: true },
 			{
-				label: "Reveal in VS Code Explorer",
+				label: tr("webview.menu.reveal"),
 				disabled: revealId === undefined,
 				action: () => EventListener.revealItem(revealId),
 			},
 			{ separator: true },
 			{
-				label: "New Folder",
+				label: tr("webview.menu.newFolder"),
 				action: () => EventListener.createFolder(targetFolderId),
 			},
 		]);

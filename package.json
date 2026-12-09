@@ -1,7 +1,7 @@
 {
 	"name": "friendly-explorer",
-	"displayName": "Friendly File Explorer",
-	"description": "A Windows Explorer-style file manager for VS Code with image thumbnails, file-type icons, grid/list/recursive views, and move/delete/New Folder — built for remote and SSH development.",
+	"displayName": "%displayName%",
+	"description": "%description%",
 	"version": "1.6.6",
 	"publisher": "wzy-777",
 	"repository": {
@@ -66,55 +66,55 @@
 	"main": "./dist/extension.js",
 	"contributes": {
 		"configuration": {
-			"title": "Friendly File Explorer",
+			"title": "%configuration.title%",
 			"properties": {
 				"sorting.byPathOptions.localeMatcher": {
 					"type": "string",
 					"default": "best fit",
-					"markdownDescription": "The locale matching algorithm to use. Possible values are \"`lookup`\" and \"`best fit`\"."
+					"markdownDescription": "%config.sorting.byPathOptions.localeMatcher.description%"
 				},
 				"sorting.byPathOptions.sensitivity": {
 					"type": "string",
 					"default": "variant",
-					"markdownDescription": "Which differences in the strings should be taken into account. Possible values are:\n- \"`base`\": Only strings that differ in base letters compare as unequal. Examples: a ≠ b, a = á, a = A.\n- \"`accent`\": Only strings that differ in base letters or accents compare as unequal. Examples: a ≠ b, a ≠ á, a = A.\n- \"`case`\": Only strings that differ in base letters or case compare as unequal. Examples: a ≠ b, a = á, a ≠ A.\n- \"`variant`\": All strings compare as unequal."
+					"markdownDescription": "%config.sorting.byPathOptions.sensitivity.description%"
 				},
 				"sorting.byPathOptions.ignorePunctuation": {
 					"type": "boolean",
 					"default": false,
-					"markdownDescription": "Whether punctuation should be ignored."
+					"markdownDescription": "%config.sorting.byPathOptions.ignorePunctuation.description%"
 				},
 				"sorting.byPathOptions.numeric": {
 					"type": "boolean",
 					"default": true,
-					"markdownDescription": "Whether numeric collation should be used, such that \"`img1.jpg`\" > \"`img2.jpg`\" > \"`img10.jpg`\", instead of \"`img1.jpg`\" > \"`img10.jpg`\" > \"`img2.jpg`\"."
+					"markdownDescription": "%config.sorting.byPathOptions.numeric.description%"
 				},
 				"sorting.byPathOptions.caseFirst": {
 					"type": "string",
 					"default": "false",
-					"markdownDescription": "Whether upper case or lower case should sort first. Possible values are \"`upper`\", \"`lower`\" or \"`false`\" (use the locale's default)."
+					"markdownDescription": "%config.sorting.byPathOptions.caseFirst.description%"
 				},
 				"sorting.byPathOptions.collation": {
 					"type": "string",
 					"default": null,
-					"markdownDescription": "Variant collations for certain locales. Possible values include:\n- \"`compat`\" - Arabic\n- \"`dict`\" - Sinhala\n- \"`emoji`\" - root\n- \"`eor`\" - root\n- \"`phonebk`\" - German\n- \"`phonetic`\" - Lingala\n- \"`pinyin`\" - Chinese\n- \"`reformed`\" - Swedish\n- \"`stroke`\" - Chinese\n- \"`trad`\"\n- \"`zhuyin`\" - Chinese"
+					"markdownDescription": "%config.sorting.byPathOptions.collation.description%"
 				},
 				"fexp.fileOperationConcurrency": {
 					"type": "number",
 					"default": 16,
 					"minimum": 1,
 					"maximum": 32,
-					"markdownDescription": "Maximum number of parallel file operations for delete, move and paste. Values above 8 are capped for the OS Trash and non-local file systems. Raise it for many small files on high-latency file systems; lower it for slow disks."
+					"markdownDescription": "%config.fexp.fileOperationConcurrency.description%"
 				},
 				"telemetry.fexp.isTelemetryEnabled": {
 					"type": "boolean",
 					"default": true,
-					"markdownDescription": "Enable / disable telemetry of this extension. If any of the global telemetry settings, including `telemetryLevel`, `isTelemetryEnabled`, `onDidChangeTelemetryEnabled`, rejects telemetry, this setting will be treated as `false`, i.e. this extension will not send any telemetry."
+					"markdownDescription": "%config.telemetry.fexp.isTelemetryEnabled.description%"
 				}
 			}
 		},
 		"customEditors": [
 			{
-				"displayName": "Viewer (Friendly File Explorer)",
+				"displayName": "%customEditor.viewer.displayName%",
 				"viewType": "fexp.viewer",
 				"priority": "default",
 				"selector": [
@@ -127,8 +127,8 @@
 		"commands": [
 			{
 				"command": "fexp.openGallery",
-				"title": "Open Friendly Explorer",
-				"category": "Friendly File Explorer"
+				"title": "%command.openGallery.title%",
+				"category": "%command.openGallery.category%"
 			}
 		],
 		"menus": {

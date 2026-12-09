@@ -40,5 +40,6 @@
 ## CSP 与 nonce
 - `utils.nonce` 是模块级固定值（非每次随机）。
 - Gallery：`default-src 'none'`；`script-src 'nonce-...'`；`style-src` / `font-src` / `img-src` 用 `webview.cspSource`（`img-src` 另允许 `https:`）。
+- Gallery 的 `headHTML()` 还注入一个带 nonce 的内联脚本，提供 `window.__FEXP_I18N__`（当前语言文案表）与 `window.__FEXP_LOCALE__`；`script.js` 用 `tr()` 读取。JSON 中的 HTML 特殊字符（如 `<`）会被转义，防止提前闭合脚本。改注入内容时保持 nonce。
 - Viewer：`script-src 'nonce-...'`，并额外从 `https://unpkg.com` 加载 panzoom（`img-src` 允许 `cspSource https:`）。
 - 不要用 `style-src 'unsafe-inline'`；动态定位（框选矩形）通过 CSSOM 设置 `element.style` 是允许的。

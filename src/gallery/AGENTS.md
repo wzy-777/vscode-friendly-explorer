@@ -91,6 +91,12 @@
 - Loading 状态由 `renderLoading()` 统一计算：`gScanLoading || gOperationBusy || gPathPending`。后台 `responseMetadata` 的 `done` 只清扫描 loading，不会提前隐藏删除/移动/跳转的进度。
 - 卡片里的文件名最多显示两行（`-webkit-line-clamp`），完整名称在悬停 metadata tooltip 的第一行；文件夹卡片与 recursive 文件夹栏也使用同一 tooltip（`Type: Folder`、`Location`、`Modified`、`Created`，不显示 Size/Dimensions）。文件夹栏的 tooltip 挂在栏下方（`style.css` 的 `.folder-bar .tooltip-text`）。`.filename` 必须是 `flex: 0 0 auto`，否则固定高度的卡片在竖长图片下会把文件名压扁裁切。
 
+## 本地化
+- 扩展端文案统一走 `src/i18n.ts` 的 `t()`；语言在 `activate()` 时由 `vscode.env.language` 决定（`zh*` → 简体中文，其余 → 英文）。
+- `html_provider.ts` 生成静态 HTML 时用 `t()` / `label()` 填文本，并在 `headHTML()` 注入 `window.__FEXP_I18N__`（当前语言整张表）与 `window.__FEXP_LOCALE__`。
+- `script.js` 的运行时文案用 `tr(key, ...args)`；占位符是 `{0}`、`{1}`。日期格式用注入的 locale（`toLocaleString(FEXP_LOCALE, ...)`），不要再硬编码 `en-US`。
+- 新增或修改文案时，`src/i18n.ts` 的 `en` 与 `zhCn` 两张表都要补；`Record<MessageKey, string>` 会在编译期检查缺漏。
+
 ## 排序（`sorter.ts`）
 - grid/list：文件夹始终排在文件前；按当前列排序：`name` 跟随升/降序，`mtime` / `ctime` 按时间排序，`ext` / `size` 对文件夹无意义，回退为名称升序。
 - recursive（`sortRecursive()`）：分组按路径升序，组内文件按当前列 + 方向。

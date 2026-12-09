@@ -1,0 +1,16 @@
+{
+	"displayName": "Friendly File Explorer",
+	"description": "一个 Windows 资源管理器风格的 VS Code 文件管理器，支持图片缩略图、文件类型图标、网格/列表/递归视图，以及移动、删除和新建文件夹——专为远程和 SSH 开发而设计。",
+	"configuration.title": "Friendly File Explorer",
+	"command.openGallery.title": "打开 Friendly Explorer",
+	"command.openGallery.category": "Friendly File Explorer",
+	"customEditor.viewer.displayName": "查看器（Friendly File Explorer）",
+	"config.sorting.byPathOptions.localeMatcher.description": "要使用的区域匹配算法。可选值为 \"`lookup`\" 和 \"`best fit`\"。",
+	"config.sorting.byPathOptions.sensitivity.description": "比较字符串时应考虑哪些差异。可选值包括：\n- \"`base`\"：仅在基字母不同时视为不相等。例如：a ≠ b，a = á，a = A。\n- \"`accent`\"：仅在基字母或重音不同时视为不相等。例如：a ≠ b，a ≠ á，a = A。\n- \"`case`\"：仅在基字母或大小写不同时视为不相等。例如：a ≠ b，a = á，a ≠ A。\n- \"`variant`\"：所有字符串差异都视为不相等。",
+	"config.sorting.byPathOptions.ignorePunctuation.description": "是否忽略标点。",
+	"config.sorting.byPathOptions.numeric.description": "是否使用数字排序，使 \"`img1.jpg`\" > \"`img2.jpg`\" > \"`img10.jpg`\"，而不是 \"`img1.jpg`\" > \"`img10.jpg`\" > \"`img2.jpg`\"。",
+	"config.sorting.byPathOptions.caseFirst.description": "大写或小写应排在前面。可选值为 \"`upper`\"、\"`lower`\" 或 \"`false`\"（使用区域默认值）。",
+	"config.sorting.byPathOptions.collation.description": "某些区域的排序变体。可选值包括：\n- \"`compat`\" - 阿拉伯语\n- \"`dict`\" - 僧伽罗语\n- \"`emoji`\" - root\n- \"`eor`\" - root\n- \"`phonebk`\" - 德语\n- \"`phonetic`\" - 林加拉语\n- \"`pinyin`\" - 中文\n- \"`reformed`\" - 瑞典语\n- \"`stroke`\" - 中文\n- \"`trad`\"\n- \"`zhuyin`\" - 中文",
+	"config.fexp.fileOperationConcurrency.description": "删除、移动和粘贴的最大并行文件操作数。大于 8 的值会在系统回收站和非本地文件系统上被封顶。对于高延迟文件系统上的大量小文件可调高；对于慢速磁盘可调低。",
+	"config.telemetry.fexp.isTelemetryEnabled.description": "启用/禁用此扩展的遥测。如果任何全局遥测设置（包括 `telemetryLevel`、`isTelemetryEnabled`、`onDidChangeTelemetryEnabled`）拒绝遥测，此设置将被视为 `false`，即此扩展不会发送任何遥测数据。"
+}

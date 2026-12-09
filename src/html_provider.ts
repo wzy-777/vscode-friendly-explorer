@@ -1,13 +1,14 @@
 import * as vscode from 'vscode';
 import * as utils from './utils';
+import { t, htmlLang, intlLocale, getWebviewMessages, MessageKey } from './i18n';
 import { TImage, TImageGroup, TSortValue, TSubfolder, TViewMode } from 'custom_typings';
 
-const LIST_COLUMNS: Array<{ value: TSortValue, label: string }> = [
-	{ value: "name", label: "Name" },
-	{ value: "size", label: "Size" },
-	{ value: "ext", label: "Type" },
-	{ value: "mtime", label: "Date modified" },
-	{ value: "ctime", label: "Date created" },
+const LIST_COLUMNS: Array<{ value: TSortValue, labelKey: MessageKey }> = [
+	{ value: "name", labelKey: "html.column.name" },
+	{ value: "size", labelKey: "html.column.size" },
+	{ value: "ext", labelKey: "html.column.ext" },
+	{ value: "mtime", labelKey: "html.column.mtime" },
+	{ value: "ctime", labelKey: "html.column.ctime" },
 ];
 
 function formatSize(size: number) {
@@ -24,17 +25,22 @@ function formatSize(size: number) {
 	return `${value.toFixed(digits)} ${units[unitIndex]}`;
 }
 
-const DATE_FORMATTER = new Intl.DateTimeFormat(undefined, {
-	year: "numeric",
-	month: "2-digit",
-	day: "2-digit",
-	hour: "2-digit",
-	minute: "2-digit",
-});
+let dateFormatter: Intl.DateTimeFormat | undefined;
 
 function formatDate(ms: number) {
 	if (!ms) { return ""; }
-	return DATE_FORMATTER.format(new Date(ms));
+	// Resolve lazily: this module is loaded before activate() runs initI18n(),
+	// so a module-scope formatter would freeze the default locale.
+	if (!dateFormatter) {
+		dateFormatter = new Intl.DateTimeFormat(intlLocale(), {
+			year: "numeric",
+			month: "2-digit",
+			day: "2-digit",
+			hour: "2-digit",
+			minute: "2-digit",
+		});
+	}
+	return dateFormatter.format(new Date(ms));
 }
 
 /** Map a file extension (lower case) to one of the bundled file-type icons. */
@@ -128,7 +134,7 @@ export default class HTMLProvider {
 	fullHTML() {
 		return `
 		<!DOCTYPE html>
-		<html lang="en">
+		<html lang="${htmlLang()}">
 		<head>${this.headHTML()}</head>
 		<body>${this.bodyHTML()}</body>
 		</html>
@@ -143,10 +149,17 @@ export default class HTMLProvider {
 			`img-src ${this.webview.cspSource} https:;`,
 			`style-src ${this.webview.cspSource};`,
 		].join(' ');
+		// The webview cannot import src/i18n.ts, so hand it the active table.
+		// Escaping "<" keeps the JSON from closing the inline script early.
+		const messages = JSON.stringify(getWebviewMessages()).replace(/</g, '\\u003c');
 		return `
 		<meta charset="UTF-8">
 		<meta name="viewport" content="width=device-width, initial-scale=1.0">
 		<meta http-equiv="Content-Security-Policy" content="${securityPolicyContent}">
+		<script nonce="${utils.nonce}">
+			window.__FEXP_I18N__ = ${messages};
+			window.__FEXP_LOCALE__ = "${intlLocale()}";
+		</script>
 		<link href="${this.cssFileUri}" rel="stylesheet" />
 		<script defer nonce="${utils.nonce}" src="${this.jsFileUri}"></script>
 		`.trim();
@@ -156,77 +169,79 @@ export default class HTMLProvider {
 		return [
 			this.toolbarHTML(),
 			this.listHeaderHTML(),
-			`<div class="gallery-content grid-view"><p class="empty">Loading…</p></div>`,
+			`<div class="gallery-content grid-view"><p class="empty">${utils.escapeHtml(t('html.empty.loading'))}</p></div>`,
 		].join('\n').trim();
 	}
 
 	toolbarHTML() {
 		const icon = (name: string) => utils.escapeHtml(this.icons[name].toString());
+		const label = (key: MessageKey, ...args: Array<string | number>) =>
+			utils.escapeHtml(t(key, ...args));
 		return `
 		<div class="toolbar">
-			<button class="toolbar-button codicon up-button" title="Go to parent folder (Backspace)">
-				<img src="${icon("arrowUp")}" alt="Go to parent folder" />
+			<button class="toolbar-button codicon up-button" title="${label('html.toolbar.goUp')}">
+				<img src="${icon("arrowUp")}" alt="${label('html.toolbar.goUpAlt')}" />
 			</button>
-			<button class="toolbar-button codicon refresh-button" title="Refresh">
-				<img src="${icon("refresh")}" alt="Refresh" />
+			<button class="toolbar-button codicon refresh-button" title="${label('html.toolbar.refresh')}">
+				<img src="${icon("refresh")}" alt="${label('html.toolbar.refreshAlt')}" />
 			</button>
-			<button class="toolbar-button codicon expand-all" title="Expand all folders" hidden>
-				<img src="${icon("expandAll")}" alt="Expand all folders" />
+			<button class="toolbar-button codicon expand-all" title="${label('html.toolbar.expandAll')}" hidden>
+				<img src="${icon("expandAll")}" alt="${label('html.toolbar.expandAllAlt')}" />
 			</button>
-			<button class="toolbar-button codicon collapse-all" title="Collapse all folders" hidden>
-				<img src="${icon("collapseAll")}" alt="Collapse all folders" />
+			<button class="toolbar-button codicon collapse-all" title="${label('html.toolbar.collapseAll')}" hidden>
+				<img src="${icon("collapseAll")}" alt="${label('html.toolbar.collapseAllAlt')}" />
 			</button>
 			<div
 				class="current-path"
 				tabindex="0"
 				role="textbox"
-				aria-label="Current folder path"
-				title="Current folder path — click to edit"
+				aria-label="${label('html.toolbar.pathAria')}"
+				title="${label('html.toolbar.pathTitle')}"
 			></div>
 			<div class="toolbar-spacer"></div>
-			<span class="loading-status" hidden><span class="loading-spinner"></span>Loading…</span>
+			<span class="loading-status" hidden><span class="loading-spinner"></span>${label('html.toolbar.loading')}</span>
 			<div class="search-box">
 				<input
 					class="search-input"
 					type="search"
-					placeholder="Search files (Ctrl+F)"
+					placeholder="${label('html.toolbar.searchPlaceholder')}"
 					spellcheck="false"
-					aria-label="Search files"
+					aria-label="${label('html.toolbar.searchAria')}"
 				/>
 				<span class="search-count" hidden></span>
 			</div>
 			<div class="selection-info"></div>
-			<button class="toolbar-button codicon delete-button" title="Delete selected items (Delete)" disabled>
-				<img src="${icon("trash")}" alt="Delete selected items" />
+			<button class="toolbar-button codicon delete-button" title="${label('html.toolbar.deleteTitle')}" disabled>
+				<img src="${icon("trash")}" alt="${label('html.toolbar.deleteAlt')}" />
 			</button>
 			<div class="view-toggle">
-				<button class="toolbar-button codicon view-grid active" title="Grid view (current folder)">
-					<img src="${icon("grid")}" alt="Grid view" />
+				<button class="toolbar-button codicon view-grid active" title="${label('html.toolbar.viewGridTitle')}">
+					<img src="${icon("grid")}" alt="${label('html.toolbar.viewGridAlt')}" />
 				</button>
-				<button class="toolbar-button codicon view-list" title="List view (current folder)">
-					<img src="${icon("list")}" alt="List view" />
+				<button class="toolbar-button codicon view-list" title="${label('html.toolbar.viewListTitle')}">
+					<img src="${icon("list")}" alt="${label('html.toolbar.viewListAlt')}" />
 				</button>
-				<button class="toolbar-button codicon view-recursive" title="Recursive view (all files, expandable)">
-					<img src="${icon("tree")}" alt="Recursive view" />
+				<button class="toolbar-button codicon view-recursive" title="${label('html.toolbar.viewRecursiveTitle')}">
+					<img src="${icon("tree")}" alt="${label('html.toolbar.viewRecursiveAlt')}" />
 				</button>
 			</div>
 			<div class="sort-options">
-				<span>Sort by</span>
+				<span>${label('html.toolbar.sortBy')}</span>
 				<select id="dropdown-sort" class="dropdown">
-					<option value="name">Name</option>
-					<option value="ext">File type</option>
-					<option value="size">File size</option>
-					<option value="ctime">Created date</option>
-					<option value="mtime">Modified date</option>
+					<option value="name">${label('html.sort.name')}</option>
+					<option value="ext">${label('html.sort.ext')}</option>
+					<option value="size">${label('html.sort.size')}</option>
+					<option value="ctime">${label('html.sort.ctime')}</option>
+					<option value="mtime">${label('html.sort.mtime')}</option>
 				</select>
 				<div class="sort-order">
-					<button class="sort-order-arrow codicon" title="Toggle sort order">
+					<button class="sort-order-arrow codicon" title="${label('html.sort.orderTitle')}">
 						<img
 							class="sort-order-arrow-img"
 							src="${icon("arrowUp")}"
 							data-arrow-up="${icon("arrowUp")}"
 							data-arrow-down="${icon("arrowDown")}"
-							alt="Sort order"
+							alt="${label('html.sort.orderAlt')}"
 						/>
 					</button>
 				</div>
@@ -238,7 +253,7 @@ export default class HTMLProvider {
 	listHeaderHTML() {
 		const columns = LIST_COLUMNS.map(column => `
 			<span class="list-col col-${column.value} sortable" data-sort="${column.value}">
-				${column.label}<span class="sort-indicator"></span>
+				${utils.escapeHtml(t(column.labelKey))}<span class="sort-indicator"></span>
 			</span>
 		`).join("");
 		return `
@@ -281,7 +296,7 @@ export default class HTMLProvider {
 				<span class="list-col col-thumb"><img class="folder-icon" src="${iconSrc}" alt="" draggable="false" /></span>
 				<span class="list-col col-name">${name}</span>
 				<span class="list-col col-size">—</span>
-				<span class="list-col col-type">Folder</span>
+				<span class="list-col col-type">${utils.escapeHtml(t('html.list.folderType'))}</span>
 				<span class="list-col col-mtime">${utils.escapeHtml(folder.statsLoaded ? formatDate(folder.mtime) : "—")}</span>
 				<span class="list-col col-ctime">${utils.escapeHtml(folder.statsLoaded ? formatDate(folder.ctime) : "—")}</span>
 			</div>
@@ -311,6 +326,10 @@ export default class HTMLProvider {
 		const chevronDown = utils.escapeHtml(this.icons["chevronDown"].toString());
 		const chevronRight = utils.escapeHtml(this.icons["chevronRight"].toString());
 		const count = group.images.length;
+		const countLabel = utils.escapeHtml(t(
+			count === 1 ? 'html.folderBar.fileCountOne' : 'html.folderBar.fileCountOther',
+			count,
+		));
 		const metadata = utils.escapeHtml(JSON.stringify({
 			path: utils.getDisplayPath(group.uri),
 			mtime: group.mtime,
@@ -334,7 +353,7 @@ export default class HTMLProvider {
 				alt=""
 			/>
 			<span class="folder-bar-title">${utils.escapeHtml(label)}</span>
-			<span class="folder-bar-count">${count} file${count === 1 ? "" : "s"}</span>
+			<span class="folder-bar-count">${countLabel}</span>
 			<span class="tooltip-text"></span>
 		</button>
 		`.trim();

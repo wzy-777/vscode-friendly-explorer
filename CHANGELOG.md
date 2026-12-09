@@ -1,5 +1,9 @@
 # Change Log
 
+## [Unreleased]
+### Added
+- The extension UI now follows VS Code's display language. A Chinese (`zh-cn`) translation is bundled for the gallery, context menus, dialogs, status messages, the image viewer title, and every settings description (`package.nls.json` / `package.nls.zh-cn.json`). Runtime strings use `src/i18n.ts`; the active message table is injected into the webviews so `script.js` can translate its menus, hover cards and empty states. Other display languages fall back to English.
+
 ## [1.6.6] - 2026-12-09
 ### Added
 - Hover a folder card in Grid view or a folder bar in Recursive view to see its properties: full name, `Type: Folder`, absolute location, modified date, and created date. Folder timestamps load with the visible-item metadata and fill into an already-open hover card.

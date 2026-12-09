@@ -5,6 +5,7 @@ import { TImage, TImageGroup, TFolder, TSortValue, TSubfolder, TViewMode } from 
 import CustomSorter from './sorter';
 import HTMLProvider from '../html_provider';
 import { reporter } from '../telemetry';
+import { t } from '../i18n';
 import { canUseFastFileOperations, fastCaseRename, fastCopyFile, fastRename } from '../node_fs';
 
 export let disposable: vscode.Disposable;
@@ -15,9 +16,7 @@ export function activate(context: vscode.ExtensionContext) {
 			const resolved = await resolveRootFolder(galleryFolder);
 			if (!resolved.root) {
 				if (!resolved.canceled) {
-					vscode.window.showErrorMessage(
-						"Friendly File Explorer: Working folder not found, open a folder and try again"
-					);
+					vscode.window.showErrorMessage(t('gallery.error.workingFolderNotFound'));
 				}
 				return;
 			}
@@ -28,9 +27,7 @@ export function activate(context: vscode.ExtensionContext) {
 				await gallery.createPanel();
 			} catch (error) {
 				const message = error instanceof Error ? error.message : String(error);
-				vscode.window.showErrorMessage(
-					`Friendly File Explorer: Failed to open "${utils.getUriName(root)}": ${message}`
-				);
+				vscode.window.showErrorMessage(t('gallery.error.failedToOpen', utils.getUriName(root), message));
 			}
 		});
 	disposable = command;
@@ -59,7 +56,7 @@ async function resolveRootFolder(galleryFolder?: vscode.Uri): Promise<{
 	}
 
 	const picked = await vscode.window.showWorkspaceFolderPick({
-		placeHolder: "Select a folder to open in Friendly File Explorer",
+		placeHolder: t('gallery.workspaceFolderPick.placeholder'),
 	});
 	return { root: picked?.uri, canceled: !picked };
 }
@@ -75,7 +72,8 @@ type TItem = {
 type TClipboardItem = TItem;
 
 function itemKindLabel(kind: TItem["kind"]) {
-	return kind === "folder" ? "Folder" : kind === "image" ? "Image" : "File";
+	return kind === "folder" ? t('itemKind.folder')
+		: kind === "image" ? t('itemKind.image') : t('itemKind.file');
 }
 
 /** Count images and non-image files in a listing (telemetry uses them separately). */
@@ -177,7 +175,7 @@ class GalleryWebview {
 	) { }
 
 	private title() {
-		return `Friendly File Explorer: ${utils.getUriName(this.rootUri)}`;
+		return t('gallery.panel.title', utils.getUriName(this.rootUri));
 	}
 
 	/**
@@ -466,9 +464,7 @@ class GalleryWebview {
 						// preceding navigation rather than the old root.
 						const target = utils.resolveFolderPath(this.rootUri, input);
 						if (!target) {
-							vscode.window.showErrorMessage(
-								`Friendly File Explorer: Invalid folder path "${input.trim()}"`
-							);
+							vscode.window.showErrorMessage(t('gallery.error.invalidFolderPath', input.trim()));
 							this.postError(webview, requestId);
 							return;
 						}
@@ -477,16 +473,12 @@ class GalleryWebview {
 							const stat = await vscode.workspace.fs.stat(target);
 							isDirectory = (stat.type & vscode.FileType.Directory) !== 0;
 						} catch {
-							vscode.window.showErrorMessage(
-								`Friendly File Explorer: Folder not found "${input.trim()}"`
-							);
+							vscode.window.showErrorMessage(t('gallery.error.folderNotFound', input.trim()));
 							this.postError(webview, requestId);
 							return;
 						}
 						if (!isDirectory) {
-							vscode.window.showErrorMessage(
-								`Friendly File Explorer: Not a folder "${input.trim()}"`
-							);
+							vscode.window.showErrorMessage(t('gallery.error.notAFolder', input.trim()));
 							this.postError(webview, requestId);
 							return;
 						}
@@ -1458,25 +1450,33 @@ class GalleryWebview {
 		const enableTrash = vscode.workspace.getConfiguration('files').get<boolean>('enableTrash', true);
 		const useTrash = enableTrash && !isRemote
 			&& items.every(item => item.uri.scheme === "file");
-		const verb = useTrash ? "Delete" : "Permanently Delete";
+		const verb = useTrash
+			? t('gallery.dialog.delete.buttonTrash')
+			: t('gallery.dialog.delete.buttonPermanent');
 
 		const names = items.slice(0, 10).map(
 			item => `${itemKindLabel(item.kind)}: ${item.name}`
 		);
-		if (items.length > 10) { names.push(`...and ${items.length - 10} more`); }
+		if (items.length > 10) { names.push(t('gallery.dialog.delete.moreNames', items.length - 10)); }
 		const detailLines = [
 			useTrash
-				? "Selected items will be moved to the system Trash / Recycle Bin."
-				: "Selected items will be permanently deleted. This cannot be undone.",
+				? t('gallery.dialog.delete.trashDetail')
+				: t('gallery.dialog.delete.permanentDetail'),
 			...(items.some(item => item.kind === "folder")
-				? ["Folders are deleted recursively, including any non-image files."] : []),
+				? [t('gallery.dialog.delete.folderDetail')] : []),
 			"",
 			...names,
 		];
 		const detail = detailLines.join("\n");
 
 		const confirmation = await vscode.window.showWarningMessage(
-			`${verb} ${items.length} item${items.length === 1 ? "" : "s"}?`,
+			t(useTrash
+				? (items.length === 1
+					? 'gallery.dialog.delete.titleTrashOne'
+					: 'gallery.dialog.delete.titleTrashOther')
+				: (items.length === 1
+					? 'gallery.dialog.delete.titlePermanentOne'
+					: 'gallery.dialog.delete.titlePermanentOther'), items.length),
 			{ modal: true, detail },
 			verb,
 		);
@@ -1521,7 +1521,7 @@ class GalleryWebview {
 		if (this.containsAnyItem(itemIds)) { this.scheduleRefresh(); }
 		if (errors.length > 0) {
 			vscode.window.showErrorMessage(
-				`Friendly File Explorer: Failed to delete ${errors.length} item(s): ${errors.join("; ")}`
+				t('gallery.error.failedToDelete', errors.length, errors.join("; "))
 			);
 		}
 	}
@@ -1535,7 +1535,7 @@ class GalleryWebview {
 		const items = this.resolveItems(ids);
 		if (items.length === 0) { this.postError(webview); return; }
 		if (items.some(item => item.id === target.id)) {
-			vscode.window.showErrorMessage("Friendly File Explorer: A folder cannot be moved into itself.");
+			vscode.window.showErrorMessage(t('gallery.error.moveIntoSelf'));
 			this.postError(webview);
 			return;
 		}
@@ -1556,15 +1556,15 @@ class GalleryWebview {
 
 		if (items.some(item => item.kind === "folder"
 			&& utils.isEqualOrParentUri(targetUri, item.uri))) {
-			vscode.window.showErrorMessage(
-				"Friendly File Explorer: A folder cannot be moved into itself or one of its subfolders."
-			);
+			vscode.window.showErrorMessage(t('gallery.error.moveIntoSelfOrSubfolder'));
 			this.postError(webview);
 			return;
 		}
 		if (items.every(item => GalleryWebview.isDirectChildOf(item, targetUri))) {
 			vscode.window.showInformationMessage(
-				`Friendly File Explorer: The selected item${items.length === 1 ? " is" : "s are"} already in "${targetName}".`
+				t(items.length === 1
+					? 'gallery.info.alreadyInTarget.one'
+					: 'gallery.info.alreadyInTarget.other', targetName)
 			);
 			this.postError(webview);
 			return;
@@ -1589,19 +1589,23 @@ class GalleryWebview {
 			seen.add(key);
 			picks.push({ label, description, target: uri });
 		};
-		addPick(`$(folder) ${utils.getUriName(this.rootUri)}`, "Current gallery folder", this.rootUri);
+		addPick(
+			`$(folder) ${utils.getUriName(this.rootUri)}`,
+			t('gallery.quickPick.currentGalleryFolder'),
+			this.rootUri,
+		);
 		for (const folder of vscode.workspace.workspaceFolders ?? []) {
 			addPick(`$(folder) ${folder.name}`, utils.getAbsolutePath(folder.uri), folder.uri);
 		}
 		picks.push({
-			label: "$(edit) Enter a folder path…",
-			description: "Absolute path, file:// URI, or path relative to the current folder",
+			label: t('gallery.quickPick.enterFolderPath'),
+			description: t('gallery.quickPick.enterFolderPathDescription'),
 		});
 
 		const picked = await vscode.window.showQuickPick(picks, {
 			placeHolder: items.length === 1
-				? `Move "${items[0].name}" to folder`
-				: `Move ${items.length} items to folder`,
+				? t('gallery.quickPick.moveOne.placeholder', items[0].name)
+				: t('gallery.quickPick.moveMany.placeholder', items.length),
 			matchOnDescription: true,
 		});
 		if (!picked) { return undefined; }
@@ -1614,35 +1618,29 @@ class GalleryWebview {
 		let value = utils.getAbsolutePath(this.rootUri);
 		while (!this.disposed) {
 			const input = await vscode.window.showInputBox({
-				prompt: "Move to folder",
-				placeHolder: "Absolute folder path on the file system",
+				prompt: t('gallery.input.moveToFolder.prompt'),
+				placeHolder: t('gallery.input.moveToFolder.placeholder'),
 				value,
 				valueSelection: [value.length, value.length],
 				validateInput: (text) => text.trim() && utils.resolveFolderPath(this.rootUri, text)
-					? undefined : "Enter a valid folder path",
+					? undefined : t('gallery.input.moveToFolder.invalid'),
 			});
 			if (input === undefined || this.disposed) { return undefined; }
 
 			const target = utils.resolveFolderPath(this.rootUri, input.trim());
 			if (!target) {
 				value = input;
-				await vscode.window.showErrorMessage(
-					`Friendly File Explorer: Invalid folder path "${input.trim()}"`
-				);
+				await vscode.window.showErrorMessage(t('gallery.error.invalidFolderPath', input.trim()));
 				continue;
 			}
 			try {
 				const stat = await vscode.workspace.fs.stat(target);
 				if (stat.type & vscode.FileType.Directory) { return target; }
 				value = input;
-				await vscode.window.showErrorMessage(
-					`Friendly File Explorer: Not a folder "${input.trim()}"`
-				);
+				await vscode.window.showErrorMessage(t('gallery.error.notAFolder', input.trim()));
 			} catch {
 				value = input;
-				await vscode.window.showErrorMessage(
-					`Friendly File Explorer: Folder not found "${input.trim()}"`
-				);
+				await vscode.window.showErrorMessage(t('gallery.error.folderNotFound', input.trim()));
 			}
 		}
 		return undefined;
@@ -1722,7 +1720,7 @@ class GalleryWebview {
 		)];
 		if (conflicts.length > 0) {
 			vscode.window.showErrorMessage(
-				`Friendly File Explorer: Cannot move because these names already exist in "${target.name}": ${conflicts.join(", ")}`
+				t('gallery.error.moveConflict', target.name, conflicts.join(", "))
 			);
 			this.postError(webview);
 			return;
@@ -1764,7 +1762,7 @@ class GalleryWebview {
 		if (this.containsAnyItem(itemIds)) { this.scheduleRefresh(); }
 		if (errors.length > 0) {
 			vscode.window.showErrorMessage(
-				`Friendly File Explorer: Failed to move ${errors.length} item(s): ${errors.join("; ")}`
+				t('gallery.error.failedToMove', errors.length, errors.join("; "))
 			);
 		}
 	}
@@ -1845,7 +1843,9 @@ class GalleryWebview {
 			},
 		);
 		vscode.window.setStatusBarMessage(
-			`Friendly File Explorer: ${isCut ? "Cut" : "Copied"} ${items.length} item${items.length === 1 ? "" : "s"}`,
+			isCut
+				? t(items.length === 1 ? 'gallery.status.cutOne' : 'gallery.status.cutOther', items.length)
+				: t(items.length === 1 ? 'gallery.status.copiedOne' : 'gallery.status.copiedOther', items.length),
 			3000,
 		);
 	}
@@ -1872,9 +1872,7 @@ class GalleryWebview {
 		}
 		const target = this.resolvePasteTarget(targetFolderId);
 		if (!target) {
-			vscode.window.showErrorMessage(
-				"Friendly File Explorer: The target folder is no longer available. Refresh and try again."
-			);
+			vscode.window.showErrorMessage(t('gallery.error.targetGone'));
 			this.postError(webview);
 			return;
 		}
@@ -1907,13 +1905,13 @@ class GalleryWebview {
 					// Copying/moving a folder into itself or one of its
 					// descendants would recurse forever or destroy the source.
 					if (utils.isEqualOrParentUri(target, item.uri)) {
-						return { conflict: `${item.name} (target is inside the source)` };
+						return { conflict: t('gallery.conflict.insideSource', item.name) };
 					}
 					const destination = vscode.Uri.joinPath(target, item.name);
 					const destinationKey = destination.toString();
 					const key = caseInsensitive ? destinationKey.toLowerCase() : destinationKey;
 					if (destinations.has(key)) {
-						return { conflict: `${item.name} (duplicate name)` };
+						return { conflict: t('gallery.conflict.duplicateName', item.name) };
 					}
 					destinations.add(key);
 					if (existingNames) {
@@ -1939,7 +1937,7 @@ class GalleryWebview {
 
 			if (conflicts.length > 0) {
 				vscode.window.showErrorMessage(
-					`Friendly File Explorer: Cannot paste into "${utils.getUriName(target)}". These names already exist or are invalid: ${conflicts.join(", ")}`
+					t('gallery.error.pasteConflict', utils.getUriName(target), conflicts.join(", "))
 				);
 				this.postError(webview);
 				return;
@@ -2021,13 +2019,14 @@ class GalleryWebview {
 				"errorCount": errors.length,
 			});
 			if (errors.length > 0) {
-				vscode.window.showErrorMessage(
-					`Friendly File Explorer: Failed to ${isCut ? "move" : "copy"} ${errors.length} item(s): ${errors.join("; ")}`
-				);
+				vscode.window.showErrorMessage(isCut
+					? t('gallery.error.failedToPasteMove', errors.length, errors.join("; "))
+					: t('gallery.error.failedToPasteCopy', errors.length, errors.join("; ")));
 			} else {
-				vscode.window.setStatusBarMessage(
-					`Friendly File Explorer: ${isCut ? "Moved" : "Copied"} ${usable.length} item${usable.length === 1 ? "" : "s"}`,
-					3000,
+				vscode.window.setStatusBarMessage(isCut
+					? t(usable.length === 1 ? 'gallery.status.movedOne' : 'gallery.status.movedOther', usable.length)
+					: t(usable.length === 1 ? 'gallery.status.copiedOne' : 'gallery.status.copiedOther', usable.length),
+				3000,
 				);
 			}
 		} finally {
@@ -2050,7 +2049,7 @@ class GalleryWebview {
 			// The gallery can browse above the workspace; the built-in Explorer
 			// only shows workspace contents.
 			void vscode.window.showInformationMessage(
-				"Friendly File Explorer: This item is outside the workspace, so VS Code's Explorer cannot reveal it."
+				t('gallery.info.outsideWorkspace')
 			);
 			return;
 		}
@@ -2103,10 +2102,7 @@ class GalleryWebview {
 		if (items.length === 0) {
 			// Do not postError here: it would clear the loading state of a
 			// rescan that happens to be in flight.
-			vscode.window.setStatusBarMessage(
-				"Friendly File Explorer: The selected item is no longer available",
-				3000,
-			);
+			vscode.window.setStatusBarMessage(t('gallery.status.selectionGone'), 3000);
 			return;
 		}
 
@@ -2130,8 +2126,10 @@ class GalleryWebview {
 		});
 		vscode.window.setStatusBarMessage(
 			items.length === 1
-				? `Friendly File Explorer: Copied ${relative ? "relative path" : "path"}`
-				: `Friendly File Explorer: Copied ${items.length} ${relative ? "relative paths" : "paths"}`,
+				? t(relative ? 'gallery.status.copiedRelativePath' : 'gallery.status.copiedPath')
+				: t(relative
+					? 'gallery.status.copiedRelativePaths'
+					: 'gallery.status.copiedPaths', items.length),
 			3000,
 		);
 	}
@@ -2146,20 +2144,20 @@ class GalleryWebview {
 			const folder = this.recursiveGroups.find(group => group.id === parentFolderId)
 				?? this.contents?.subfolders.find(subfolder => subfolder.id === parentFolderId);
 			if (!folder) {
-				vscode.window.showErrorMessage(
-					"Friendly File Explorer: The target folder is no longer available. Please refresh and try again."
-				);
+				vscode.window.showErrorMessage(t('gallery.error.targetGoneRefresh'));
 				this.postError(webview);
 				return;
 			}
 			parentUri = folder.uri;
 		}
 
-		let suggestedName = await this.findAvailableFolderName(parentUri, "New Folder");
+		let suggestedName = await this.findAvailableFolderName(parentUri, t('gallery.suggest.newFolder'));
 		const parentIsRoot = parentUri.toString() === this.rootUri.toString();
 		const parentName = utils.getUriName(parentUri);
 		const windowsRules = utils.isWindowsFileUri(parentUri);
-		const prompt = parentIsRoot ? "New folder name" : `New folder name in "${parentName}"`;
+		const prompt = parentIsRoot
+			? t('gallery.input.newFolderName')
+			: t('gallery.input.newFolderNameIn', parentName);
 		while (true) {
 			const value = await vscode.window.showInputBox({
 				prompt,
@@ -2193,14 +2191,14 @@ class GalleryWebview {
 					await this.refresh(webview);
 					if (this.viewMode === "recursive") {
 						vscode.window.showInformationMessage(parentIsRoot
-							? `Friendly File Explorer: Created folder "${name}". Empty folders are not shown in recursive view; switch to Grid or List to see it.`
-							: `Friendly File Explorer: Created folder "${name}" in "${parentName}". Empty folders are not shown in recursive view; open that folder in Grid or List to see it.`
+							? t('gallery.info.createdFolderRoot', name)
+							: t('gallery.info.createdFolderInRecursive', name, parentName)
 						);
 					} else if (!parentIsRoot) {
 						// The new folder is inside the right-clicked sub-folder, so
 						// the current listing does not change; acknowledge it.
 						vscode.window.showInformationMessage(
-							`Friendly File Explorer: Created folder "${name}" in "${parentName}".`
+							t('gallery.info.createdFolderIn', name, parentName)
 						);
 					}
 				} catch (error) {
@@ -2216,9 +2214,7 @@ class GalleryWebview {
 
 			// Name is taken: tell the user and ask again with the same name.
 			suggestedName = name;
-			await vscode.window.showErrorMessage(
-				`Friendly File Explorer: "${name}" already exists in this folder.`
-			);
+			await vscode.window.showErrorMessage(t('gallery.error.nameExists', name));
 		}
 	}
 
@@ -2229,9 +2225,7 @@ class GalleryWebview {
 			? this.itemById.get(itemId) ?? this.groupById.get(itemId)?.group
 			: undefined;
 		if (!item) {
-			vscode.window.showErrorMessage(
-				"Friendly File Explorer: The selected item is no longer available. Please refresh and try again."
-			);
+			vscode.window.showErrorMessage(t('gallery.error.itemGoneRefresh'));
 			this.postError(webview);
 			return;
 		}
@@ -2239,9 +2233,7 @@ class GalleryWebview {
 		// letter case between the workspace root and findFiles results).
 		if (utils.isEqualOrParentUri(item.uri, this.rootUri)
 			&& utils.isEqualOrParentUri(this.rootUri, item.uri)) {
-			vscode.window.showErrorMessage(
-				"Friendly File Explorer: The folder open in Friendly File Explorer cannot be renamed from here."
-			);
+			vscode.window.showErrorMessage(t('gallery.error.cannotRenameRoot'));
 			this.postError(webview);
 			return;
 		}
@@ -2254,7 +2246,9 @@ class GalleryWebview {
 		// Like Explorer, preselect the stem of a file name but the whole folder name.
 		const dotIndex = name.lastIndexOf('.');
 		const extensionStart = isFolder || dotIndex <= 0 ? name.length : dotIndex;
-		const prompt = `Rename ${isFolder ? "folder" : "file"} "${name}"`;
+		const prompt = isFolder
+			? t('gallery.input.renameFolder', name)
+			: t('gallery.input.renameFile', name);
 		let suggestedName = name;
 
 		while (!this.disposed) {
@@ -2286,9 +2280,7 @@ class GalleryWebview {
 					await vscode.workspace.fs.stat(destination);
 					// Never overwrite: ask again with the conflicting name kept.
 					suggestedName = newName;
-					await vscode.window.showErrorMessage(
-						`Friendly File Explorer: "${newName}" already exists in this folder.`
-					);
+					await vscode.window.showErrorMessage(t('gallery.error.nameExists', newName));
 					continue;
 				} catch {
 					// destination is free
@@ -2427,7 +2419,7 @@ class GalleryWebview {
 
 	private showError(error: unknown) {
 		const message = error instanceof Error ? error.message : String(error);
-		vscode.window.showErrorMessage(`Friendly File Explorer: ${message}`);
+		vscode.window.showErrorMessage(t('gallery.error.generic', message));
 	}
 
 	private dispose() {

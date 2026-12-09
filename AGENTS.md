@@ -27,6 +27,7 @@ npm run deploy        # vsce publish（需 VSCE_PAT；CI 在 production 分支�
 5. **遥测事件同步登记**：新增或修改事件时更新仓库根目录 `telemetry.json`。
 6. **`custom_typings` 是 ambient module**：用 `import { ... } from 'custom_typings'`，不要改成相对路径。
 7. **不要削弱 webview CSP**：保持 `utils.nonce`（模块级固定）与 `nonce` / `cspSource` 的正确用法。
+8. **本地化**：语言跟随 `vscode.env.language`。manifest 静态文本走 `package.json` 的 `%key%` + `package.nls.json` / `package.nls.zh-cn.json`；运行时文案走 `src/i18n.ts` 的 `t()`，`zhCn` 用 `Record<MessageKey, string>` 强制补齐所有 key；Webview 不能 import i18n，文案表由 `HTMLProvider.headHTML()` 注入为 `window.__FEXP_I18N__`，`script.js` 用 `tr()` 读取。新增文案时同步 `src/i18n.ts` 的中英文条目。
 
 ## 什么时候看哪个文件
 

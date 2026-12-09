@@ -1,6 +1,7 @@
 import path from 'path';
 import * as vscode from 'vscode';
 import * as utils from '../utils';
+import { t, htmlLang } from '../i18n';
 import { reporter } from '../telemetry';
 
 export let disposable: vscode.Disposable;
@@ -73,7 +74,7 @@ export function getWebviewContent(
 
 	return (
 		`<!DOCTYPE html>
-		<html lang="en">
+		<html lang="${htmlLang()}">
 		<head>
 			<meta charset="UTF-8">
 			<meta name="viewport" content="width=device-width, initial-scale=1.0">
@@ -81,7 +82,7 @@ export function getWebviewContent(
 			<link href="${styleHref}" rel="stylesheet" />
 			<script nonce="${utils.nonce}" src='https://unpkg.com/panzoom@9.4.0/dist/panzoom.min.js'></script>
 
-			<title>Friendly File Explorer: Viewer</title>
+			<title>${utils.escapeHtml(t('viewer.title'))}</title>
 			</head>
 		<body>
 			<div id="container">
