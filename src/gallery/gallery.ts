@@ -574,6 +574,13 @@ class GalleryWebview {
 					webview,
 				);
 				break;
+
+			case "POST.gallery.moveToFolder":
+				await this.moveToFolder(
+					Array.isArray(message.ids) ? message.ids : [],
+					webview,
+				);
+				break;
 		}
 	}
 
@@ -1513,7 +1520,7 @@ class GalleryWebview {
 			: this.contents?.subfolders.find(folder => folder.id === targetFolderId);
 		if (!target) { this.postError(webview); return; }
 
-		let items = this.resolveItems(ids);
+		const items = this.resolveItems(ids);
 		if (items.length === 0) { this.postError(webview); return; }
 		if (items.some(item => item.id === target.id)) {
 			vscode.window.showErrorMessage("Friendly File Explorer: A folder cannot be moved into itself.");
@@ -1521,13 +1528,138 @@ class GalleryWebview {
 			return;
 		}
 
+		await this.moveResolvedItems(items, target, webview, "gallery.messageListener.moveItems");
+	}
+
+	/** Move the selection into a folder outside the current listing. */
+	private async moveToFolder(ids: unknown[], webview: vscode.Webview) {
+		// Unlike resolveItems(), this also resolves recursive group headers so a
+		// whole subfolder can be moved out of the tree.
+		const items = this.resolveClipboardItems(ids);
+		if (items.length === 0) { this.postError(webview); return; }
+
+		const targetUri = await this.pickMoveTargetFolder(items);
+		if (!targetUri || this.disposed) { this.postError(webview); return; }
+		const targetName = utils.getUriName(targetUri);
+
+		if (items.some(item => item.kind === "folder"
+			&& utils.isEqualOrParentUri(targetUri, item.uri))) {
+			vscode.window.showErrorMessage(
+				"Friendly File Explorer: A folder cannot be moved into itself or one of its subfolders."
+			);
+			this.postError(webview);
+			return;
+		}
+		if (items.every(item => GalleryWebview.isDirectChildOf(item, targetUri))) {
+			vscode.window.showInformationMessage(
+				`Friendly File Explorer: The selected item${items.length === 1 ? " is" : "s are"} already in "${targetName}".`
+			);
+			this.postError(webview);
+			return;
+		}
+
+		await this.moveResolvedItems(
+			items,
+			{ uri: targetUri, name: targetName },
+			webview,
+			"gallery.messageListener.moveToFolder",
+		);
+	}
+
+	/** QuickPick of the gallery root, workspace folders and an arbitrary path. */
+	private async pickMoveTargetFolder(items: readonly TItem[]): Promise<vscode.Uri | undefined> {
+		const picks: Array<vscode.QuickPickItem & { target?: vscode.Uri }> = [];
+		const seen = new Set<string>();
+		const addPick = (label: string, description: string, uri: vscode.Uri) => {
+			// Windows drive letters/UNC authorities are case-insensitive.
+			const key = utils.isWindowsFileUri(uri) ? uri.toString().toLowerCase() : uri.toString();
+			if (seen.has(key)) { return; }
+			seen.add(key);
+			picks.push({ label, description, target: uri });
+		};
+		addPick(`$(folder) ${utils.getUriName(this.rootUri)}`, "Current gallery folder", this.rootUri);
+		for (const folder of vscode.workspace.workspaceFolders ?? []) {
+			addPick(`$(folder) ${folder.name}`, utils.getAbsolutePath(folder.uri), folder.uri);
+		}
+		picks.push({
+			label: "$(edit) Enter a folder path…",
+			description: "Absolute path, file:// URI, or path relative to the current folder",
+		});
+
+		const picked = await vscode.window.showQuickPick(picks, {
+			placeHolder: items.length === 1
+				? `Move "${items[0].name}" to folder`
+				: `Move ${items.length} items to folder`,
+			matchOnDescription: true,
+		});
+		if (!picked) { return undefined; }
+		if (picked.target) { return picked.target; }
+		return this.promptMoveTargetPath();
+	}
+
+	/** Ask for a folder path until an existing folder is entered (Esc cancels). */
+	private async promptMoveTargetPath(): Promise<vscode.Uri | undefined> {
+		let value = utils.getAbsolutePath(this.rootUri);
+		while (!this.disposed) {
+			const input = await vscode.window.showInputBox({
+				prompt: "Move to folder",
+				placeHolder: "Absolute folder path on the file system",
+				value,
+				valueSelection: [value.length, value.length],
+				validateInput: (text) => text.trim() && utils.resolveFolderPath(this.rootUri, text)
+					? undefined : "Enter a valid folder path",
+			});
+			if (input === undefined || this.disposed) { return undefined; }
+
+			const target = utils.resolveFolderPath(this.rootUri, input.trim());
+			if (!target) {
+				value = input;
+				await vscode.window.showErrorMessage(
+					`Friendly File Explorer: Invalid folder path "${input.trim()}"`
+				);
+				continue;
+			}
+			try {
+				const stat = await vscode.workspace.fs.stat(target);
+				if (stat.type & vscode.FileType.Directory) { return target; }
+				value = input;
+				await vscode.window.showErrorMessage(
+					`Friendly File Explorer: Not a folder "${input.trim()}"`
+				);
+			} catch {
+				value = input;
+				await vscode.window.showErrorMessage(
+					`Friendly File Explorer: Folder not found "${input.trim()}"`
+				);
+			}
+		}
+		return undefined;
+	}
+
+	/** Whether `item` already sits directly inside `folder`. */
+	private static isDirectChildOf(item: TItem, folder: vscode.Uri) {
+		const parent = utils.getParentFolderPath(item.uri.path);
+		return utils.isWindowsFileUri(folder)
+			? parent.toLowerCase() === folder.path.toLowerCase()
+			: parent === folder.path;
+	}
+
+	/**
+	 * Move resolved items into `target`, refusing to overwrite and skipping
+	 * items already there. Shared by in-gallery drag/drop and Move to Folder.
+	 */
+	private async moveResolvedItems(
+		items: TItem[],
+		target: { uri: vscode.Uri, name: string },
+		webview: vscode.Webview,
+		telemetryEvent: string,
+	) {
 		// in the recursive view a group header is a drop target; ignore images
 		// that already live in that folder. getParentFolderPath() matches the
 		// group URI normalization (a drive root is "/c:/", dirname is "/c:").
-		items = items.filter(item =>
-			utils.getParentFolderPath(item.uri.path) !== target.uri.path);
-		if (items.length === 0) { this.postError(webview); return; }
-		const itemIds = new Set(items.map(item => item.id));
+		const movable = items.filter(item => !GalleryWebview.isDirectChildOf(item, target.uri));
+		if (movable.length === 0) { this.postError(webview); return; }
+		const itemIds = new Set(movable.map(item => item.id));
 
 		// Windows/NTFS (local or remote) treats README.md and Readme.md as the
 		// same destination; a case-sensitive check would let both through and
@@ -1535,7 +1667,7 @@ class GalleryWebview {
 		const caseInsensitive = utils.isWindowsFileUri(target.uri);
 		const destinations = new Map<string, string>();
 		const duplicateNames = new Set<string>();
-		for (const item of items) {
+		for (const item of movable) {
 			const destinationKey = vscode.Uri.joinPath(target.uri, item.name).toString();
 			const key = caseInsensitive ? destinationKey.toLowerCase() : destinationKey;
 			const existing = destinations.get(key);
@@ -1548,14 +1680,14 @@ class GalleryWebview {
 			}
 		}
 		const operationLimit = this.getFileOperationConcurrency(
-			[...items.map(item => item.uri), target.uri],
+			[...movable.map(item => item.uri), target.uri],
 			false,
 		);
 		// One directory read replaces one stat round-trip per item for large
 		// batches; small batches keep the cheaper per-item stat.
-		const existingNames = await this.getNameSnapshot(target.uri, items.length, operationLimit);
+		const existingNames = await this.getNameSnapshot(target.uri, movable.length, operationLimit);
 		const conflictChecks = await utils.mapConcurrent(
-			items,
+			movable,
 			operationLimit,
 			async (item) => {
 				if (duplicateNames.has(item.name)) { return item.name; }
@@ -1586,7 +1718,7 @@ class GalleryWebview {
 
 		const useFastPath = await canUseFastFileOperations(target.uri);
 		const results = await utils.mapConcurrent(
-			items,
+			movable,
 			operationLimit,
 			async (item) => {
 				const destination = vscode.Uri.joinPath(target.uri, item.name);
@@ -1607,11 +1739,11 @@ class GalleryWebview {
 		);
 		const errors = results.filter((message): message is string => typeof message === "string");
 
-		reporter.sendTelemetryEvent("gallery.messageListener.moveItems", {}, {
-			"itemCount": items.length,
-			"folderCount": items.filter(item => item.kind === "folder").length,
-			"imageCount": items.filter(item => item.kind === "image").length,
-			"fileCount": items.filter(item => item.kind === "file").length,
+		reporter.sendTelemetryEvent(telemetryEvent, {}, {
+			"itemCount": movable.length,
+			"folderCount": movable.filter(item => item.kind === "folder").length,
+			"imageCount": movable.filter(item => item.kind === "image").length,
+			"fileCount": movable.filter(item => item.kind === "file").length,
 			"errorCount": errors.length,
 		});
 		await this.refresh(webview);

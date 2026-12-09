@@ -408,6 +408,12 @@ select option {
 	border-bottom: 1px solid var(--vscode-sideBar-border, rgba(255, 255, 255, 0.08));
 }
 
+/* The whole recursive group (bar + file grid) is a drop target for its folder. */
+.folder-group.drop-target {
+	background-color: rgba(78, 201, 176, 0.1);
+	box-shadow: inset 0 0 0 2px var(--vscode-charts-green, #4ec9b0);
+}
+
 .folder-bar {
 	display: flex;
 	align-items: center;

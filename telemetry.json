@@ -191,6 +191,33 @@
                 "isMeasurement": true
             }
         },
+        "wzy-777.friendly-explorer/gallery.messageListener.moveToFolder": {
+            "itemCount": {
+                "classification": "SystemMetaData",
+                "purpose": "FeatureInsight",
+                "isMeasurement": true
+            },
+            "folderCount": {
+                "classification": "SystemMetaData",
+                "purpose": "FeatureInsight",
+                "isMeasurement": true
+            },
+            "imageCount": {
+                "classification": "SystemMetaData",
+                "purpose": "FeatureInsight",
+                "isMeasurement": true
+            },
+            "fileCount": {
+                "classification": "SystemMetaData",
+                "purpose": "FeatureInsight",
+                "isMeasurement": true
+            },
+            "errorCount": {
+                "classification": "SystemMetaData",
+                "purpose": "FeatureInsight",
+                "isMeasurement": true
+            }
+        },
         "wzy-777.friendly-explorer/gallery.messageListener.createFolder": {
             "confirmed": {
                 "classification": "SystemMetaData",

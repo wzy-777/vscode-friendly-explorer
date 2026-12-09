@@ -1,7 +1,11 @@
 # Change Log
 
 ## [Unreleased]
+### Changed
+- In Recursive view, the whole folder group — its header and the files below it — is now a drop target. Dragging an item anywhere over a group moves it into that folder, instead of requiring a precise drop on the folder bar.
+
 ### Added
+- **Move to Folder…** in the context menu moves the selection outside the current listing. Choose the gallery root or one of the workspace folders shown in VS Code's Explorer, or enter any absolute path (`/home/...`, `D:\...`, `file://` URI, UNC share, or a path relative to the current folder). VS Code does not allow a webview to start a drag that the built-in Explorer accepts, so cross-panel moves use this menu instead of dragging.
 - Rename files and folders: select one item and press `F2`, double-click its name, or use **Rename** in the context menu. The name is validated, existing names are never overwritten, files keep their extension out of the initial selection, and case-only renames (`photo.JPG` → `photo.jpg`) work. The renamed item stays selected afterwards.
 
 ## [1.6.4] - 2026-12-07

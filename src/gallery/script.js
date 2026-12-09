@@ -2028,28 +2028,48 @@ class EventListener {
 		EventListener.clearDropTargets();
 	}
 
-	static onDragOver(event) {
+	/**
+	 * The folder a drop at `event` targets. In grid/list only folder cards (and
+	 * recursive group bars) qualify; in recursive view the whole group section —
+	 * bar and its file grid — belongs to that folder, so dropping anywhere over
+	 * the group moves into it.
+	 */
+	static resolveDropFolder(event) {
+		const section = event.target.closest(".folder-group");
+		if (section && typeof section.dataset.id === "string") {
+			return {
+				id: section.dataset.id,
+				element: section,
+				bar: section.querySelector(".folder-bar"),
+			};
+		}
 		const folder = event.target.closest(".folder-item");
-		if (!folder || gDragIds.has(folder.dataset.id)) {
+		if (!folder || typeof folder.dataset.id !== "string") { return null; }
+		return { id: folder.dataset.id, element: folder, bar: folder };
+	}
+
+	static onDragOver(event) {
+		const target = EventListener.resolveDropFolder(event);
+		if (!target || gDragIds.has(target.id)) {
 			EventListener.clearDropTargets();
 			return;
 		}
 		event.preventDefault();
 		event.dataTransfer.dropEffect = "move";
-		EventListener.setDropTarget(folder);
+		EventListener.setDropTarget(target);
 	}
 
 	static onDragLeave(event) {
-		const folder = event.target.closest(".folder-item");
-		if (!folder) { return; }
-		if (event.relatedTarget && folder.contains(event.relatedTarget)) { return; }
-		folder.classList.remove("drop-target");
+		const target = EventListener.resolveDropFolder(event);
+		if (!target) { return; }
+		if (event.relatedTarget && target.element.contains(event.relatedTarget)) { return; }
+		EventListener.clearDropTargets();
 	}
 
 	static onDrop(event) {
-		const folder = event.target.closest(".folder-item");
+		const target = EventListener.resolveDropFolder(event);
 		EventListener.clearDropTargets();
-		if (!folder || gDragIds.size === 0 || gDragIds.has(folder.dataset.id)) { return; }
+		if (!target || gDragIds.size === 0 || gDragIds.has(target.id)) { return; }
 		event.preventDefault();
 
 		const ids = [...gDragIds];
@@ -2058,21 +2078,30 @@ class EventListener {
 		vscode.postMessage({
 			command: "POST.gallery.moveItems",
 			ids,
-			targetFolderId: folder.dataset.id,
+			targetFolderId: target.id,
 		});
 	}
 
 	static clearDropTargets() {
-		for (const element of document.querySelectorAll(".folder-item.drop-target")) {
+		for (const element of document.querySelectorAll(
+			".folder-item.drop-target, .folder-group.drop-target"
+		)) {
 			element.classList.remove("drop-target");
 		}
 	}
 
-	static setDropTarget(folder) {
-		for (const element of document.querySelectorAll(".folder-item.drop-target")) {
-			if (element !== folder) { element.classList.remove("drop-target"); }
+	/** Highlight the whole recursive group and its bar; flat cards highlight themselves. */
+	static setDropTarget(target) {
+		if (target.element.classList.contains("drop-target")
+			&& (!target.bar || target.bar === target.element
+				|| target.bar.classList.contains("drop-target"))) {
+			return;
 		}
-		folder.classList.add("drop-target");
+		EventListener.clearDropTargets();
+		target.element.classList.add("drop-target");
+		if (target.bar && target.bar !== target.element) {
+			target.bar.classList.add("drop-target");
+		}
 	}
 
 	/* ------------------------------ metadata tooltip ------------------------------ */
@@ -2319,6 +2348,11 @@ class EventListener {
 				),
 			},
 			{
+				label: "Move to Folder…",
+				disabled: ids.length === 0 || gOperationBusy || gPastePending,
+				action: () => EventListener.moveToFolder(ids),
+			},
+			{
 				label: "Rename",
 				// Rename acts on one entry: the right-clicked item/folder, or
 				// the single selected item when the menu was opened on empty space.
@@ -2409,6 +2443,17 @@ class EventListener {
 		vscode.postMessage({
 			command: "POST.gallery.renameItem",
 			itemId,
+		});
+	}
+
+	static moveToFolder(ids) {
+		if (!Array.isArray(ids) || ids.length === 0) { return; }
+		// The extension shows a folder picker/path prompt; keep the progress
+		// indicator up until it resolves (responseError clears it on cancel).
+		DOMManager.beginOperation();
+		vscode.postMessage({
+			command: "POST.gallery.moveToFolder",
+			ids,
 		});
 	}
 
