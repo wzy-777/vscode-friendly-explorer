@@ -49,6 +49,10 @@ declare module 'custom_typings' {
         uri: vscode.Uri,
         path: string,
         name: string,
+        mtime: number,
+        ctime: number,
+        /** Whether mtime/ctime have been read (used by the folder-bar hover card). */
+        statsLoaded: boolean,
         /** Listed files (images and other file types) inside this folder subtree group. */
         images: TImage[],
     };

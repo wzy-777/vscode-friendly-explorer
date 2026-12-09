@@ -596,6 +596,9 @@ export async function readRecursiveGroups(
 				uri: folderUri,
 				path: folderUri.path,
 				name: getUriName(folderUri),
+				mtime: 0,
+				ctime: 0,
+				statsLoaded: false,
 				images: [],
 			};
 			groups.set(folderId, group);

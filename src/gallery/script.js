@@ -220,18 +220,23 @@ function showContextMenu(x, y, items) {
 	if (first) { first.focus(); }
 }
 
+/** Fill a hover card's text from its current data-meta. */
+function updateTooltipText(element, image) {
+	const text = element.querySelector(".tooltip-text");
+	if (!text || !element.dataset.meta) { return; }
+	text.textContent = EventListener.formatMetadata(
+		element.dataset.meta,
+		image,
+		element.dataset.name || "",
+		element.dataset.kind || "file",
+	);
+}
+
 /** Refresh the metadata tooltip if the card is hovered while its image settles. */
 function refreshTooltip(image) {
 	const card = image.closest(".tooltip");
 	if (!card || !card.matches(":hover")) { return; }
-	const text = card.querySelector(".tooltip-text");
-	if (!text || !card.dataset.meta) { return; }
-	text.textContent = EventListener.formatMetadata(
-		card.dataset.meta,
-		image,
-		card.dataset.name || "",
-		card.dataset.kind === "image",
-	);
+	updateTooltipText(card, image);
 }
 
 const imageObserver = new IntersectionObserver(
@@ -732,6 +737,12 @@ class DOMManager {
 		// A change only needs one cache-busted load. Without this, scrolling an
 		// item out and back would reload its thumbnail every time.
 		if (meta.changed) { meta.changed = false; }
+		// Metadata can arrive while the card is already hovered (the first
+		// stat batch races the 0.8s tooltip delay); keep the visible text in
+		// sync instead of waiting for the pointer to leave and re-enter.
+		if (element.matches(":hover")) {
+			updateTooltipText(element, element.querySelector("img.image"));
+		}
 	}
 
 	static applyItems(message) {
@@ -776,14 +787,20 @@ class DOMManager {
 		for (const id of Object.keys(folders)) {
 			const meta = folders[id];
 			gItemMeta.set(id, meta);
+			// List rows fill their date columns; grid cards and recursive folder
+			// bars merge the timestamps into their hover metadata.
 			const element = gRenderedItems.get(id);
-			if (element && element.dataset.virtualPlaceholder !== "1"
-				&& gViewMode === "list") {
+			if (element && element.dataset.virtualPlaceholder !== "1") {
 				DOMManager.applyMetaToElement(element, meta);
+			}
+			const rendered = gRenderedGroups.get(id);
+			if (rendered && rendered.bar
+				&& rendered.bar.dataset.virtualPlaceholder !== "1") {
+				DOMManager.applyMetaToElement(rendered.bar, meta);
 			}
 		}
 		trimCache(gItemMeta, ITEM_META_CACHE_LIMIT,
-			id => gRenderedItems.has(id));
+			id => gRenderedItems.has(id) || gRenderedGroups.has(id));
 		if (message.done) { DOMManager.setLoading(false); }
 	}
 
@@ -1073,6 +1090,18 @@ class DOMManager {
 				const real = DOMManager.htmlToDOM(barHtml);
 				rendered.bar.replaceWith(real);
 				rendered.bar = real;
+				rendered.metaKey = undefined;
+			}
+		}
+		// A bar created from cached HTML may predate its stat result; merge the
+		// cached metadata so the hover card does not fall back to 1970 dates.
+		// Keep the last-applied key so render frames do not re-parse it.
+		const barMeta = gItemMeta.get(groupId);
+		if (barMeta && rendered.bar.dataset.virtualPlaceholder !== "1") {
+			const metaKey = `${barMeta.mtime}:${barMeta.ctime}`;
+			if (rendered.metaKey !== metaKey) {
+				DOMManager.applyMetaToElement(rendered.bar, barMeta);
+				rendered.metaKey = metaKey;
 			}
 		}
 		DOMManager.updateGroupBar(rendered, entry.group);
@@ -2117,7 +2146,7 @@ class EventListener {
 			tooltip.dataset.meta,
 			image,
 			tooltip.dataset.name || "",
-			tooltip.dataset.kind === "image",
+			tooltip.dataset.kind || "file",
 		);
 	}
 
@@ -2129,16 +2158,17 @@ class EventListener {
 		if (text) { text.textContent = ""; }
 	}
 
-	static formatMetadata(metadata, image, name = "", isImage = false) {
+	static formatMetadata(metadata, image, name = "", kind = "file") {
 		const data = JSON.parse(metadata);
+		const isFolder = kind === "folder";
 		// The card may clamp long names to two lines; the hover text always
-		// shows the complete file name.
+		// shows the complete file/folder name.
 		const lines = name ? [name, ""] : [];
-		const typeLine = `Type: ${data.ext || "—"}`;
+		const typeLine = `Type: ${isFolder ? "Folder" : (data.ext || "—")}`;
 		// Read the dimensions cached by the image observer instead of
 		// naturalWidth/naturalHeight: while the thumbnail is still loading (or
 		// has failed) those report the placeholder's 150x150 / 0x0 size.
-		const naturalSize = isImage && image && image.dataset
+		const naturalSize = kind === "image" && image && image.dataset
 			? image.dataset.naturalSize || ""
 			: "";
 
@@ -2158,6 +2188,9 @@ class EventListener {
 				lines.push(`Dimensions: ${naturalSize}`);
 			}
 			lines.push(typeLine);
+			if (isFolder && data.path) {
+				lines.push(`Location: ${data.path}`);
+			}
 			return lines.join("\n");
 		}
 
@@ -2171,6 +2204,15 @@ class EventListener {
 		};
 		const modified = new Date(data.mtime).toLocaleString("en-US", dateOptions);
 		const created = new Date(data.ctime).toLocaleString("en-US", dateOptions);
+
+		if (isFolder) {
+			lines.push(typeLine);
+			if (data.path) {
+				lines.push(`Location: ${data.path}`);
+			}
+			lines.push(`Modified: ${modified}`, `Created: ${created}`);
+			return lines.join("\n");
+		}
 
 		if (naturalSize) {
 			lines.push(`Dimensions: ${naturalSize}`);

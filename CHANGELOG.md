@@ -1,5 +1,13 @@
 # Change Log
 
+## [Unreleased]
+### Added
+- Hover a folder card in Grid view or a folder bar in Recursive view to see its properties: full name, `Type: Folder`, absolute location, modified date, and created date. Folder timestamps load with the visible-item metadata and fill into an already-open hover card.
+
+### Changed
+- The toolbar search box now sits on the right, immediately before the selected/folder/file count.
+- Long folder paths in the toolbar keep their tail visible: when the path does not fit, the leading characters are replaced with `…` instead of the trailing ones. Editing the path still uses the normal left-to-right view.
+
 ## [1.6.5] - 2026-12-09
 ### Added
 - Rename files and folders: select one item and press `F2`, double-click its name, or use **Rename** in the context menu. The name is validated, existing names are never overwritten, files keep their extension out of the initial selection, and case-only renames (`photo.JPG` → `photo.jpg`) work. The renamed item stays selected afterwards.

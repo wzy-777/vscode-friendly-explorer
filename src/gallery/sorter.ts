@@ -81,10 +81,15 @@ export default class CustomSorter {
         const byName = (a: { name: string }, b: { name: string }) => this.comparator(a.name, b.name);
         return [...groups]
             .sort((a, b) => a.path.localeCompare(b.path))
-            .map(group => ({
-                ...group,
-                images: [...group.images].sort(this.getFileComparator(byName)),
-            }));
+            .map(group => {
+                // Keep the group object identity: folder metadata is applied
+                // asynchronously by id, and cloning here would orphan stat
+                // results that arrive while an in-flight sort replaces the
+                // array (the bars would lose Modified/Created for the rest of
+                // the generation).
+                group.images = [...group.images].sort(this.getFileComparator(byName));
+                return group;
+            });
     }
 
     private getFolderComparator(byName: (a: TSubfolder, b: TSubfolder) => number) {

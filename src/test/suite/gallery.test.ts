@@ -128,6 +128,9 @@ suite('wzy-777.friendly-explorer: Gallery Test Suite', () => {
 				uri: vscode.Uri.file('/home/user/root/b'),
 				path: '/home/user/root/b',
 				name: 'b',
+				mtime: 1000,
+				ctime: 1000,
+				statsLoaded: true,
 				images: [image('b2.jpg', { size: 20 }), image('b1.jpg', { size: 10 })],
 			},
 			{
@@ -135,6 +138,9 @@ suite('wzy-777.friendly-explorer: Gallery Test Suite', () => {
 				uri: vscode.Uri.file('/home/user/root/a'),
 				path: '/home/user/root/a',
 				name: 'a',
+				mtime: 1000,
+				ctime: 1000,
+				statsLoaded: true,
 				images: [image('a2.jpg', { size: 30 }), image('a1.jpg', { size: 40 })],
 			},
 		];

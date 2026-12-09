@@ -183,6 +183,8 @@ export default class HTMLProvider {
 				aria-label="Current folder path"
 				title="Current folder path — click to edit"
 			></div>
+			<div class="toolbar-spacer"></div>
+			<span class="loading-status" hidden><span class="loading-spinner"></span>Loading…</span>
 			<div class="search-box">
 				<input
 					class="search-input"
@@ -193,8 +195,6 @@ export default class HTMLProvider {
 				/>
 				<span class="search-count" hidden></span>
 			</div>
-			<div class="toolbar-spacer"></div>
-			<span class="loading-status" hidden><span class="loading-spinner"></span>Loading…</span>
 			<div class="selection-info"></div>
 			<button class="toolbar-button codicon delete-button" title="Delete selected items (Delete)" disabled>
 				<img src="${icon("trash")}" alt="Delete selected items" />
@@ -253,6 +253,7 @@ export default class HTMLProvider {
 		id: string,
 		name: string,
 		className: string,
+		title?: string,
 	) {
 		return [
 			`class="${className}"`,
@@ -260,7 +261,7 @@ export default class HTMLProvider {
 			`data-kind="${kind}"`,
 			`data-name="${utils.escapeHtml(name)}"`,
 			`draggable="true"`,
-			kind === "folder" ? `title="${utils.escapeHtml(name)}"` : "",
+			title ? `title="${utils.escapeHtml(title)}"` : "",
 		].filter(Boolean).join(" ");
 	}
 
@@ -272,7 +273,9 @@ export default class HTMLProvider {
 		const iconSrc = utils.escapeHtml(this.icons["folder"].toString());
 		const name = utils.escapeHtml(folder.name);
 		if (viewMode === "list") {
-			const attributes = this.itemAttributes("folder", folder.id, folder.name, "gallery-item folder-item list-row");
+			const attributes = this.itemAttributes(
+				"folder", folder.id, folder.name, "gallery-item folder-item list-row", folder.name,
+			);
 			return `
 			<div ${attributes}>
 				<span class="list-col col-thumb"><img class="folder-icon" src="${iconSrc}" alt="" draggable="false" /></span>
@@ -284,9 +287,19 @@ export default class HTMLProvider {
 			</div>
 			`.trim();
 		}
-		const attributes = this.itemAttributes("folder", folder.id, folder.name, "gallery-item folder-item");
+		// Folders have no size, but the hover card shows the full name (grid
+		// names are clamped), the absolute location and the streamed timestamps.
+		const metadata = utils.escapeHtml(JSON.stringify({
+			path: utils.getDisplayPath(folder.uri),
+			mtime: folder.mtime,
+			ctime: folder.ctime,
+		}));
+		const attributes = this.itemAttributes(
+			"folder", folder.id, folder.name, "gallery-item folder-item tooltip",
+		);
 		return `
-		<div ${attributes}>
+		<div ${attributes} data-meta='${metadata}'>
+			<span class="tooltip-text"></span>
 			<img class="folder-icon" src="${iconSrc}" alt="" draggable="false" />
 			<div class="item-name">${name}</div>
 		</div>
@@ -298,14 +311,20 @@ export default class HTMLProvider {
 		const chevronDown = utils.escapeHtml(this.icons["chevronDown"].toString());
 		const chevronRight = utils.escapeHtml(this.icons["chevronRight"].toString());
 		const count = group.images.length;
+		const metadata = utils.escapeHtml(JSON.stringify({
+			path: utils.getDisplayPath(group.uri),
+			mtime: group.mtime,
+			ctime: group.ctime,
+		}));
 		return `
 		<button
-			class="folder-bar folder-item"
+			class="folder-bar folder-item tooltip"
 			data-id="${utils.escapeHtml(group.id)}"
 			data-kind="folder"
+			data-name="${utils.escapeHtml(label)}"
 			data-path="${utils.escapeHtml(group.path)}"
+			data-meta='${metadata}'
 			data-state="expanded"
-			title="${utils.escapeHtml(group.path)}"
 		>
 			<img
 				class="folder-arrow"
@@ -316,6 +335,7 @@ export default class HTMLProvider {
 			/>
 			<span class="folder-bar-title">${utils.escapeHtml(label)}</span>
 			<span class="folder-bar-count">${count} file${count === 1 ? "" : "s"}</span>
+			<span class="tooltip-text"></span>
 		</button>
 		`.trim();
 	}

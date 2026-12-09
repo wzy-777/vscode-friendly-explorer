@@ -94,11 +94,27 @@ img {
 	white-space: nowrap;
 	overflow: hidden;
 	text-overflow: ellipsis;
+	/* Keep the tail of a long path visible: an RTL box moves the ellipsis to
+	   the left edge, while text-align keeps short paths left-aligned. */
+	direction: rtl;
+	text-align: left;
 	cursor: text;
 	user-select: text;
 	-webkit-user-select: text;
 	outline: none;
 	opacity: 0.9;
+}
+
+/* Without a leading strong-LTR character, the bidi algorithm can move a POSIX
+   leading "/" or a UNC "\\" to the end of the RTL box. The zero-width LRM
+   keeps the path characters in their original order (and is not copyable). */
+.current-path::before {
+	content: "\200E";
+}
+
+/* Editing is LTR, so the LRM (and its extra caret stop) is unnecessary. */
+.current-path.editing::before {
+	content: none;
 }
 
 .current-path:hover {
@@ -114,6 +130,8 @@ img {
 	overflow-x: auto;
 	overflow-y: hidden;
 	text-overflow: clip;
+	/* Normal LTR caret/selection while typing. */
+	direction: ltr;
 	border-color: var(--vscode-focusBorder, #007fd4);
 	background-color: var(--vscode-input-background, #3c3c3c);
 	color: var(--vscode-input-foreground, #cccccc);
@@ -134,7 +152,8 @@ img {
 	gap: 6px;
 	flex: 0 1 240px;
 	min-width: 120px;
-	margin-left: 8px;
+	/* Sits on the right, immediately before the selection/count summary. */
+	margin: 0 8px;
 }
 
 .search-input {
@@ -393,6 +412,19 @@ select option {
 	overflow: hidden;
 }
 
+/* Folder hover cards include the absolute Location and both timestamps, so
+   their text can be taller than the fixed 210px row. Let folder cards draw it
+   outside their box, and lift the hovered card above its neighbouring rows.
+   Each .gallery-item is a `contain: layout` stacking context, hence the
+   z-index bump (the sticky toolbar/header above still win at 900/1000). */
+.grid-view .folder-item {
+	overflow: visible;
+}
+
+.grid-view .folder-item:hover {
+	z-index: 10;
+}
+
 .grid-view .gallery-item:hover,
 .group-grid .gallery-item:hover {
 	box-shadow: 0 0 10px var(--vscode-focusBorder, rgba(255, 255, 255, 0.5));
@@ -431,6 +463,10 @@ select option {
 
 .folder-bar:hover {
 	background-color: var(--vscode-list-hoverBackground, rgba(255, 255, 255, 0.08));
+	/* A cut bar has opacity < 1, which makes it a stacking context and traps
+	   the tooltip below the group's file cards. Lift the hovered bar (and its
+	   tooltip) above the z-auto cards; the sticky header at 900 still wins. */
+	z-index: 10;
 }
 
 .folder-bar.drop-target {
@@ -646,6 +682,14 @@ select option {
 	visibility: visible;
 	opacity: 0.92;
 	transition-delay: 0.8s;
+}
+
+/* Recursive folder bars are only 34px tall: hang their card below the bar
+   instead of covering it, and let long absolute paths use the extra width. */
+.folder-bar .tooltip-text {
+	top: calc(100% + 4px);
+	width: max-content;
+	max-width: min(480px, 80vw);
 }
 
 /* ------------------------------- misc ------------------------------- */

@@ -753,6 +753,9 @@ class GalleryWebview {
 						group.label,
 					),
 				};
+				if (!group.group.statsLoaded) {
+					statTargets.push({ id, kind: "folder", uri: group.group.uri });
+				}
 				continue;
 			}
 			const item = this.itemById.get(id);
@@ -903,7 +906,11 @@ class GalleryWebview {
 
 		const viewMode = this.viewMode;
 		const images = this.getActiveImages();
-		const folders = viewMode === "recursive" ? [] : (this.contents?.subfolders ?? []);
+		// Recursive folder bars show the same hover card, so include their
+		// folders in the stat pass that size/date sorting already pays for.
+		const folders: Array<TSubfolder | TImageGroup> = viewMode === "recursive"
+			? this.recursiveGroups
+			: (this.contents?.subfolders ?? []);
 		const imageById = new Map(images.map(image => [image.id, image]));
 		const folderById = new Map(folders.map(folder => [folder.id, folder]));
 		const startedAt = Date.now();
@@ -949,7 +956,7 @@ class GalleryWebview {
 		generation: number,
 		viewMode: TViewMode,
 		images: TImage[],
-		folders: TSubfolder[],
+		folders: Array<TSubfolder | TImageGroup>,
 		startedAt: number,
 	) {
 		if (this.disposed || generation !== this.contentGeneration) { return; }
@@ -997,12 +1004,17 @@ class GalleryWebview {
 		for (const target of fresh) { this.pendingStatIds.set(target.id, generation); }
 
 		const imageById = new Map<string, TImage>();
-		const folderById = new Map<string, TSubfolder>();
+		const folderById = new Map<string, TSubfolder | TImageGroup>();
 		for (const target of fresh) {
 			const item = this.itemById.get(target.id);
-			if (!item) { continue; }
-			if ("isImage" in item) { imageById.set(item.id, item); }
-			else { folderById.set(item.id, item); }
+			if (item) {
+				if ("isImage" in item) { imageById.set(item.id, item); }
+				else { folderById.set(item.id, item); }
+				continue;
+			}
+			// Recursive folder bars are requested by group id, not as items.
+			const group = this.groupById.get(target.id);
+			if (group) { folderById.set(group.group.id, group.group); }
 		}
 
 		const isCancelled = () => this.disposed || generation !== this.contentGeneration;
@@ -1037,7 +1049,7 @@ class GalleryWebview {
 	private updateMetadata(
 		results: utils.TStatResult[],
 		imageById: Map<string, TImage>,
-		folderById: Map<string, TSubfolder>,
+		folderById: Map<string, TSubfolder | TImageGroup>,
 	) {
 		const imageMetadata: Record<string, {
 			size: number, mtime: number, ctime: number, changed: boolean,

@@ -25,7 +25,7 @@
 - 这些都是运行时文件，未打进 bundle。发布由 `.vscodeignore` 控制：排除 `src/**/*.ts`，保留 js/css 与 `assets/`、`docs/logo-128.png`、`dist/`。
 
 ## 数据模型与 ID
-- `src/custom_typings.ts` 用 `declare module 'custom_typings'` 定义 `TImage` / `TSubfolder` / `TFolder`（`TFolder` 表示当前文件夹的即时内容）/ `TImageGroup`（递归视图中的一个文件夹分组）；以 `from 'custom_typings'` 引用。`TImage` / `TSubfolder` 带 `statsLoaded`，区分“已列出”和“已读到 size/mtime/ctime”；`TImage` 现在代表任意文件条目，用 `isImage` 区分缩略图/文件图标。
+- `src/custom_typings.ts` 用 `declare module 'custom_typings'` 定义 `TImage` / `TSubfolder` / `TFolder`（`TFolder` 表示当前文件夹的即时内容）/ `TImageGroup`（递归视图中的一个文件夹分组）；以 `from 'custom_typings'` 引用。`TImage` / `TSubfolder` / `TImageGroup` 都带 `statsLoaded`，区分“已列出”和“已读到 size/mtime/ctime”（文件夹只读 mtime/ctime）；`TImage` 现在代表任意文件条目，用 `isImage` 区分缩略图/文件图标。`TSubfolder` 与 `TImageGroup` 的 mtime/ctime 用于列表列、排序和文件夹悬停属性卡片。
 - ID 由 `utils.hash256()` 生成：`'H' + sha256(uri.toString())` 截断 16 位；folder 与 image 都用完整 URI，避免不同 scheme/authority 下相同路径冲突。
 - webview 与扩展之间用 **ID** 指定条目（打开、导航、删除、移动），扩展端再解析回 `vscode.Uri`，因此远程路径不会退化为本地路径。
 - `utils.readFolder()` 是直接内容扫描的唯一构造点，`utils.readRecursiveGroups()` 用 `workspace.findFiles('**/*', buildScanExclude(...))` 构造递归分组（显式合并 `files.exclude` + `search.exclude`，因为 `findFiles` 默认只应用 `files.exclude`）；两者都不逐个 `stat`。`utils.statAll()` 负责有界并发的统计：默认只 stat webview 当前窗口内的条目，按 size/mtime/ctime 排序时才全量 stat。`stat` 失败的条目保持 `statsLoaded: false`（列表显示 “—”，按时间/大小排序时排在末尾）。

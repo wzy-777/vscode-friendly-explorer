@@ -14,6 +14,7 @@
 - **grid / list**：当前文件夹的直接内容（`utils.readFolder()`，不递归）。子文件夹 + 所有文件；文件夹在前，按名称升序。
 - **recursive**：当前根目录下全部文件，用 `utils.readRecursiveGroups()`（`workspace.findFiles('**/*')`，显式传入 `utils.getScanExcludePatterns()` 合并后的 `files.exclude` + `search.exclude`；`findFiles` 默认不遵循 `search.exclude`/`.gitignore`）按文件夹分组，组按路径升序，可展开/折叠；组内文件按当前排序规则。空文件夹不会出现在分组里。分组 URI 的父目录路径由 `utils.getParentFolderPath()` 规范化（盘符根保持 `/c:/`，否则 `Uri.fsPath` 会退化成盘符相对的 `c:`）；`moveItems` 判断条目是否已在目标组内时复用同一函数，两边必须同步。
 - 每个文件条目带 `isImage`（由 `package.json` 的图片扩展名决定）：图片渲染缩略图，其他文件按扩展名映射到 `assets/file*.svg` 图标（`html_provider.ts` 的 `fileIconKey()`）。非图片条目只 stat、不生成缩略图 URL。
+- 文件夹条目（grid/list 的 `TSubfolder` 与 recursive 的 `TImageGroup`）也只 stat `mtime`/`ctime`；grid 文件夹卡片与 recursive 文件夹栏用同一套 `.tooltip` + `data-meta` 机制显示悬停属性（名称、Type、Location、Modified、Created）。recursive 的文件夹栏在 `postItems` 请求时按 group id 加入可见 stat。
 - 文件按 `valueName`（name / ext / size / ctime / mtime）+ `ascending` 排序，并列时按名称升序。
 - `utils.readFolder()` 读取 `TFolder`（`uri` / `path` / `name` / `images[]` / `subfolders[]`，其中 `images[]` 现在包含所有文件条目）；`utils.readRecursiveGroups()` 读取 `TImageGroup[]`；类型定义在 `custom_typings`。
 - **两阶段扫描 + 按需 stat**：`readFolder()` / `readRecursiveGroups()` 只发一次 `readDirectory` / `findFiles`，条目的 `size`/`mtime`/`ctime` 先留空（`statsLoaded: false`）。webview 只请求当前可见窗口条目的 HTML，扩展端同时只 stat 这些条目（有界并发 16、每批 64），通过 `POST.gallery.responseMetadata` 推送。只有按 size/mtime/ctime 排序才启动一次全量 stat（`startStatsAll`，并发 32、每批 200）；全部加载完成后重新排序并发送新的 `responseView`。新扫描会取消旧扫描（generation + `CancellationToken`）。
@@ -54,7 +55,7 @@
   - recursive：`groups: [{ id, label, imageIds: id[] }]`（`folders` / `images` 为空数组）。
   - `counts: { folders, files, totalFolders, totalFiles }`（前两个是过滤后的数量，后两个是未过滤总数）。
 - `responseItems`：`{ command, generation, revision, requested: id[], items: { id: { html } }, groupBars: { id: { html } } }`。只包含 `requestItems` 要的那一页；`requested` 中未返回的 ID 表示条目已消失，前端不再重复请求。
-- `responseMetadata`：`{ command, generation, images: { id: { size, mtime, ctime, changed } }, folders: { id: { mtime, ctime } }, done }`。`changed` 在“mtime 与上次已知值不同”或“watcher 收到该 URI 的 change 事件”时为 true，前端据此给 `data-src` 追加 cache-buster 并重新加载；其余字段原地更新 `data-meta` 与列表列。默认只覆盖当前可见窗口，`done` 只表示这一批可见 stat 结束。
+- `responseMetadata`：`{ command, generation, images: { id: { size, mtime, ctime, changed } }, folders: { id: { mtime, ctime } }, done }`。`changed` 在“mtime 与上次已知值不同”或“watcher 收到该 URI 的 change 事件”时为 true，前端据此给 `data-src` 追加 cache-buster 并重新加载；其余字段原地更新 `data-meta` 与列表列。`folders` 同时覆盖 grid/list 的子文件夹和 recursive 的分组文件夹（id 为分组 id）。默认只覆盖当前可见窗口，`done` 只表示这一批可见 stat 结束。
 - `clipboardState`：`{ count, isCut, ids }`；`ids` 只在 cut 时非空，前端据此给条目/分组栏加 `.cut` 置灰样式。`requestView` 响应后也会补发一次。前端在 `cutItems` / `copyItems` 时也会乐观调用 `applyClipboardState`，让置灰与 Ctrl/Cmd+V 立即可用；扩展端解析失败时会补发一次真实状态来回滚。
 - `pasteDone`：粘贴消息处理结束（成功、冲突、取消、提前返回）时由扩展端在 `finally` 中发送；前端据此清除键盘粘贴的 `gPastePending`。`gPastePending` 本身参与 `renderLoading()`（显示 spinner）与菜单 Paste 的 disabled 判断，因此等待/执行导航后的粘贴期间进度可见、重复粘贴与菜单粘贴被正确禁用，即使导航 `responseView` 已提前清掉 `gOperationBusy`。
 - `selectItem`：`{ itemId }`；重命名完成、`refresh()` 已下发新 `responseView` 后发送。前端只在新 ID 属于当前 `folders` / `images`（recursive 为 `imageIds`）时把它设为唯一选中项，否则静默忽略。
@@ -84,10 +85,11 @@
 - 在内容区右键打开自定义 `.context-menu`：**Cut / Copy / Paste**、**Move to Folder…**、**Rename**、**Copy Path / Copy Relative Path**、**Reveal in VS Code Explorer**、**New Folder**。Move to Folder 与 Cut/Copy 一样作用于整个选择（右键未选中条目时只作用于该条目），用于移动到工作区根目录或任意路径；VS Code 的 Explorer 不接受 webview 拖出的文件，所以跨目录移动走这个入口。Rename 作用于右键的单个条目/分组头（右键空白处时为唯一选中项），多选时只重命名被右键的那一项。右键未选中条目时 Cut/Copy 与 Copy Path/Copy Relative Path 只作用于该条目；右键已选中条目或空白处作用于整个选择。Copy Path 输出可粘进终端的原生绝对路径，Copy Relative Path 相对当前根目录；多选时按视图顺序每行一个。Paste 的目标是右键的文件夹/分组，空白处为当前根目录。菜单支持 Esc、上下键、点击外部/滚动/失焦关闭，禁用项（空剪贴板的 Paste、多选时的 Reveal）不参与键盘焦点。
 - 文件名/文件夹名是可选文本：mousedown 落在名称上时临时把卡片 `draggable` 设为 false，让浏览器进行文本选择；从缩略图/图标拖动仍然移动条目。非折叠的原生文本选区完全位于名称元素或空闲路径栏内（即用户拖选了文件名/文件夹名/路径文本）时 `Ctrl/Cmd+C` 走浏览器默认复制，不经过条目剪贴板；其他情况下它复制选中的条目（`Ctrl/Cmd+X` 始终剪切条目）。`onContentClick` / `startMarquee` / `onDragStart` / `endPathEdit` / `onPathBlur` 会清除残留的文本选区，避免它劫持条目快捷键；右键菜单打开时快捷键优先按菜单快照执行，不受残留文本选区影响。Shift+Click 名称只禁止拖动卡片，不进入文本拖选，保证区间选择生效。
 - recursive 的文件夹栏单击展开/折叠、双击进入该文件夹；工具栏 Expand All / Collapse All 只在该模式显示。
-- 工具栏：Up、Refresh、可编辑路径框（显示完整路径，单击进入编辑，Enter 跳转、Esc 取消）、搜索框（`Ctrl/Cmd+F` 聚焦，按名称子串过滤完整模型，Esc 清空）、删除、grid/list/recursive 切换、排序下拉与升降序箭头；列表表头可点击排序。选择信息始终显示 `N selected, X folders, Y files`（未选择时为文件夹/文件数，搜索时为匹配数）；这里的计数是当前视图/搜索结果的数量，不是选中项的构成。
+- 工具栏：Up、Refresh、可编辑路径框（显示完整路径，单击进入编辑，Enter 跳转、Esc 取消）、弹性空隙、搜索框（右侧紧邻选择/数量信息；`Ctrl/Cmd+F` 聚焦，按名称子串过滤完整模型，Esc 清空）、删除、grid/list/recursive 切换、排序下拉与升降序箭头；列表表头可点击排序。选择信息始终显示 `N selected, X folders, Y files`（未选择时为文件夹/文件数，搜索时为匹配数）；这里的计数是当前视图/搜索结果的数量，不是选中项的构成。
 - 路径框的 pending 用自增 `requestId` 关联请求，只有带回相同 id 的 `responseView` / `responseError` 才结束它；IME 组合输入期间（`isComposing` / keyCode 229）的 Enter/Escape 直接忽略。
+- 超长路径显示不全时省略号在**左侧**，优先露出路径尾部：`.current-path` 用 `direction: rtl` + `text-align: left`，并用零宽 LRM (`::before`) 保证 POSIX 前导 `/` 与 UNC 前导 `\\` 不被 bidi 重排；进入编辑态（`.editing`）切回 `direction: ltr`。
 - Loading 状态由 `renderLoading()` 统一计算：`gScanLoading || gOperationBusy || gPathPending`。后台 `responseMetadata` 的 `done` 只清扫描 loading，不会提前隐藏删除/移动/跳转的进度。
-- 卡片里的文件名最多显示两行（`-webkit-line-clamp`），完整名称在悬停 metadata tooltip 的第一行；`.filename` 必须是 `flex: 0 0 auto`，否则固定高度的卡片在竖长图片下会把文件名压扁裁切。
+- 卡片里的文件名最多显示两行（`-webkit-line-clamp`），完整名称在悬停 metadata tooltip 的第一行；文件夹卡片与 recursive 文件夹栏也使用同一 tooltip（`Type: Folder`、`Location`、`Modified`、`Created`，不显示 Size/Dimensions）。文件夹栏的 tooltip 挂在栏下方（`style.css` 的 `.folder-bar .tooltip-text`）。`.filename` 必须是 `flex: 0 0 auto`，否则固定高度的卡片在竖长图片下会把文件名压扁裁切。
 
 ## 排序（`sorter.ts`）
 - grid/list：文件夹始终排在文件前；按当前列排序：`name` 跟随升/降序，`mtime` / `ctime` 按时间排序，`ext` / `size` 对文件夹无意义，回退为名称升序。
@@ -95,6 +97,7 @@
 - 文件按 `valueName` + `ascending`；文本字段用缓存的 `Intl.Collator`（构造时从设置 `sorting.byPathOptions.*` 读取一次），并列按名称升序。
 - 按 size/mtime/ctime 排序时，`statsLoaded === false` 的条目排在最后；全量 stat 完成后扩展端重新排序并下发新的 `responseView`。
 - 排序只改变 ID 模型顺序；webview 重算窗口并复用/按需请求条目 HTML，不会全量重排 DOM。
+- `sortRecursive()` 必须保持 `TImageGroup` 对象身份（只替换 `images` 数组，不克隆 group）：在途的可见 stat / 全量 stat 通过对象引用回写 `mtime`/`ctime`，克隆 group 会让其后的 stat 结果落在旧对象上，文件夹栏在本次 generation 内永久缺少日期。
 
 ## 文件监听
 `GalleryWebview.createFileWatcher()`：
