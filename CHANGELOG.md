@@ -1,6 +1,6 @@
 # Change Log
 
-## [Unreleased]
+## [1.6.6] - 2026-12-09
 ### Added
 - Hover a folder card in Grid view or a folder bar in Recursive view to see its properties: full name, `Type: Folder`, absolute location, modified date, and created date. Folder timestamps load with the visible-item metadata and fill into an already-open hover card.
 
