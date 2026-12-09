@@ -7,6 +7,7 @@ import HTMLProvider from '../html_provider';
 import { reporter } from '../telemetry';
 import { t } from '../i18n';
 import { canUseFastFileOperations, fastCaseRename, fastCopyFile, fastRename } from '../node_fs';
+import { prepareLinkedViewer, revealLinkedViewer, showLinkedImage } from '../viewer/viewer';
 
 export let disposable: vscode.Disposable;
 
@@ -168,6 +169,13 @@ class GalleryWebview {
 	private lastExpectedWatcherPrune = 0;
 	/** files.exclude + search.exclude patterns used by the recursive scan; watcher events under them are ignored. */
 	private scanExcludePatterns: string[] = [];
+	/** Latest single image selection, replayed when a viewer finishes linking. */
+	private lastSelectedImage: { uri: vscode.Uri, name: string } | undefined;
+
+	/** Viewer follow hook: see LinkedViewerOwner in viewer.ts. */
+	public getLinkedImage() {
+		return this.lastSelectedImage;
+	}
 
 	constructor(
 		private readonly context: vscode.ExtensionContext,
@@ -331,18 +339,48 @@ class GalleryWebview {
 				const image = this.findImageById(message.itemId);
 				if (!image) { return; }
 				const preview = message.preview === true;
-				void vscode.commands.executeCommand(
-					'vscode.open',
-					image.uri,
-					{
-						preserveFocus: false,
-						preview,
-						viewColumn: vscode.ViewColumn.Two,
-					},
-				);
+				if (image.isImage) {
+					this.lastSelectedImage = { uri: image.uri, name: image.name };
+				}
+				// If selection following already swapped the linked viewer to
+				// this image, reveal that tab instead of opening a duplicate.
+				if (!image.isImage || !revealLinkedViewer(image.uri, this)) {
+					if (image.isImage) {
+						// The viewer that this open creates follows the gallery's
+						// selection (see showLinkedImage / selectionChanged below).
+						prepareLinkedViewer(image.uri, this.rootUri, image.name, this);
+					}
+					void vscode.commands.executeCommand(
+						'vscode.open',
+						image.uri,
+						{
+							// Keep keyboard focus in the gallery for images: arrow keys
+							// must keep moving the selection (and the linked viewer)
+							// after the image opens in the second column. Other files
+							// open like before, with focus in their editor.
+							preserveFocus: image.isImage,
+							preview,
+							viewColumn: vscode.ViewColumn.Two,
+						},
+					);
+				}
 				reporter.sendTelemetryEvent(`${telemetryPrefix}.openImageViewer`, {
 					'preview': preview.toString(),
 				});
+				break;
+			}
+
+			case "POST.gallery.selectionChanged": {
+				// Keep an already-open linked viewer on the selected image.
+				// Folders, non-image files and multi-selections leave it alone.
+				// This runs on every arrow key, so resolve against the view's
+				// id map instead of scanning all images.
+				if (typeof message.itemId !== "string") { break; }
+				const item = this.itemById.get(message.itemId);
+				if (item && "isImage" in item && item.isImage) {
+					this.lastSelectedImage = { uri: item.uri, name: item.name };
+					showLinkedImage(item.uri, item.name, this);
+				}
 				break;
 			}
 

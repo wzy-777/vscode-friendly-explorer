@@ -12,7 +12,7 @@ VS Code's built-in Explorer is optimized for source code, and the built-in image
 
 - **See everything**: thumbnails for images; file-type icons for code, PDFs, archives, media, text, binaries, and generic files.
 - **Hover properties**: hover a file, folder card, or recursive folder bar for its full name and type, plus size/dimensions and modified/created dates. Folders also show their absolute location.
-- **Manage files in place**: `Ctrl/Cmd+Click`, `Shift+Click`, a drag selection rectangle, `Ctrl/Cmd+A`; drag items onto a folder to move them; rename with `F2`, a double-click on the name, or the context menu; delete with confirmation; right-click to create a **New Folder**.
+- **Manage files in place**: single-click or use the arrow keys to move the selection (Grid follows columns, List follows rows, Recursive moves across expanded groups), `Ctrl/Cmd+Click`, `Shift+Click`, a drag selection rectangle, `Ctrl/Cmd+A`; drag items onto a folder to move them; rename with `F2`, a double-click on the name, or the context menu; delete with confirmation; right-click to create a **New Folder**.
 - **Cut / Copy / Paste**: use `Ctrl/Cmd+X` / `Ctrl/Cmd+C` / `Ctrl/Cmd+V`, or right-click a file, folder, or multi-selection → **Cut** / **Copy**, then right-click the destination folder (or a recursive group header) → **Paste**. The keyboard paste targets the folder currently open in the gallery. Folder copies and moves are recursive. Conflicts abort with a message, and a folder cannot be pasted into itself. Cut items are dimmed until pasted.
 - **Move to Folder…**: right-click a file, folder, or selection and choose **Move to Folder…** to move it outside the current gallery listing. Pick the gallery root or a workspace folder (the folders shown in VS Code's Explorer), or enter any absolute path / `file://` URI / path relative to the current folder. VS Code does not let a webview start a file drag that the built-in Explorer accepts, so this menu is the supported way to move into a folder shown on the left.
 - **Reveal in Explorer**: right-click an item and choose **Reveal in VS Code Explorer** to select it in VS Code's built-in Explorer.
@@ -40,7 +40,7 @@ VS Code's built-in Explorer is optimized for source code, and the built-in image
 
 1. Install from the [Visual Studio Marketplace](https://marketplace.visualstudio.com/items?itemName=wzy-777.friendly-explorer).
 2. Right-click a folder in the Explorer and choose **Open Friendly Explorer**, or press `Alt+G` while the Explorer has focus.
-3. Click to select; double-click an image to open it in the viewer, a folder to enter it, or any other file in its normal editor. Double-clicking the *name* (or pressing `F2`) renames the item instead.
+3. Click to select; double-click an image to open it in the viewer, a folder to enter it, or any other file in its normal editor. Double-clicking the *name* (or pressing `F2`) renames the item instead. Once an image is open in the viewer, moving the selection with the arrow keys (or clicking another image) swaps the large image in that same tab; focus stays in the gallery so you can keep browsing.
 
 The gallery opens the workspace folder; use the path bar or the Up button to move around. `Backspace` / `Alt+Up` (`Cmd+Up` on macOS) goes to the parent folder, up to the file-system root.
 

@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 ### Added
+- Arrow keys move the selection through the gallery (Grid, List and Recursive views), scrolling the new item into view below the sticky toolbar. With nothing selected, an arrow selects the first/last item.
+- An image viewer opened from the gallery now follows the selection: clicking another image or moving with the arrow keys swaps the large image in the existing viewer tab instead of opening another tab. Focus stays in the gallery after an image opens, so arrow browsing works immediately.
 - The extension UI now follows VS Code's display language. A Chinese (`zh-cn`) translation is bundled for the gallery, context menus, dialogs, status messages, the image viewer title, and every settings description (`package.nls.json` / `package.nls.zh-cn.json`). Runtime strings use `src/i18n.ts`; the active message table is injected into the webviews so `script.js` can translate its menus, hover cards and empty states. Other display languages fall back to English.
 
 ## [1.6.6] - 2026-12-09

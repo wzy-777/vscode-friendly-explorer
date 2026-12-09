@@ -76,6 +76,8 @@ let gViewMode = "grid";
 let gGeneration = 0;
 let gSelection = new Set();
 let gAnchorId = null;
+/** Last single selection id reported to the extension for the image viewer. */
+let gNotifiedSelectionId = null;
 let gDragIds = new Set();
 let gMarquee = null;
 let gSuppressClickUntil = 0;
@@ -1239,6 +1241,22 @@ class DOMManager {
 		}
 		gSelection = next;
 		if (changed) { DOMManager.updateSelectionInfo(); }
+		DOMManager.notifySelectionChanged();
+	}
+
+	/**
+	 * Report the selected image so a viewer opened from the gallery can follow
+	 * selection changes. Only single selections are sent: Ctrl+Click and
+	 * marquee multi-selections leave the viewer on the last shown image.
+	 */
+	static notifySelectionChanged() {
+		// A marquee updates the selection on every mousemove; only report its
+		// final state (onMarqueeUp calls this again).
+		if (gMarquee) { return; }
+		const itemId = gSelection.size === 1 ? [...gSelection][0] : null;
+		if (itemId === gNotifiedSelectionId) { return; }
+		gNotifiedSelectionId = itemId;
+		vscode.postMessage({ command: "POST.gallery.selectionChanged", itemId });
 	}
 
 	/** Select a single id after the extension renamed an item (its id changed). */
@@ -1320,6 +1338,162 @@ class DOMManager {
 			return ids;
 		}
 		return gFlatIds;
+	}
+
+	/* --------------------------- keyboard navigation --------------------------- */
+
+	/** Index arrow navigation starts from: the selection, then the anchor. */
+	static navigationAnchorIndex(order) {
+		if (gSelection.size === 1) {
+			const index = order.indexOf([...gSelection][0]);
+			if (index >= 0) { return index; }
+		}
+		if (gAnchorId) {
+			const index = order.indexOf(gAnchorId);
+			if (index >= 0) { return index; }
+		}
+		// Multi-selection without a usable anchor (Ctrl/Cmd+A, marquee): the
+		// first selected item is the focus, so Down/Right moves past it.
+		for (let index = 0; index < order.length; index++) {
+			if (gSelection.has(order[index])) { return index; }
+		}
+		return -1;
+	}
+
+	/** Expanded recursive groups, in display order, with their column count. */
+	static navigationGroups(contentElement) {
+		const cols = computeGroupCols(contentElement);
+		const groups = [];
+		for (const group of (gView.groups || [])) {
+			if (gCollapsedGroups.has(group.id)) { continue; }
+			groups.push({ ids: group.imageIds, cols });
+		}
+		return groups;
+	}
+
+	/**
+	 * Id of the item one arrow step away in `direction`, or null at the edge.
+	 * Grid views move by column; recursive grids stay inside their group for
+	 * Up/Down and cross into the next/previous group on Left/Right, so the
+	 * whole file tree can be traversed with the arrow keys.
+	 */
+	static navigationTarget(direction, contentElement) {
+		if (!gView) { return null; }
+		const backwards = direction === "up" || direction === "left";
+
+		if (gView.viewMode === "recursive") {
+			const groups = DOMManager.navigationGroups(contentElement);
+			const hasItems = groups.some(group => group.ids.length > 0);
+			if (!hasItems) { return null; }
+			let anchorId = gSelection.size === 1 ? [...gSelection][0] : gAnchorId;
+			if (!anchorId && gSelection.size > 0) {
+				// Ctrl/Cmd+A or a marquee: start from the first selected file.
+				for (const group of groups) {
+					const first = group.ids.find(id => gSelection.has(id));
+					if (first) { anchorId = first; break; }
+				}
+			}
+			let groupIndex = -1;
+			let localIndex = -1;
+			if (anchorId) {
+				for (let index = 0; index < groups.length; index++) {
+					const candidate = groups[index].ids.indexOf(anchorId);
+					if (candidate >= 0) {
+						groupIndex = index;
+						localIndex = candidate;
+						break;
+					}
+				}
+			}
+			if (groupIndex < 0) {
+				if (backwards) {
+					const lastGroup = groups[groups.length - 1];
+					return lastGroup.ids[lastGroup.ids.length - 1] ?? null;
+				}
+				return groups[0].ids[0] ?? null;
+			}
+			const group = groups[groupIndex];
+			if (direction === "left") {
+				if (localIndex > 0) { return group.ids[localIndex - 1]; }
+				for (let index = groupIndex - 1; index >= 0; index--) {
+					const ids = groups[index].ids;
+					if (ids.length > 0) { return ids[ids.length - 1]; }
+				}
+				return null;
+			}
+			if (direction === "right") {
+				if (localIndex + 1 < group.ids.length) { return group.ids[localIndex + 1]; }
+				for (let index = groupIndex + 1; index < groups.length; index++) {
+					const ids = groups[index].ids;
+					if (ids.length > 0) { return ids[0]; }
+				}
+				return null;
+			}
+			const row = Math.floor(localIndex / group.cols);
+			const lastRow = Math.ceil(group.ids.length / group.cols) - 1;
+			if (direction === "up") {
+				return row > 0 ? group.ids[localIndex - group.cols] ?? null : null;
+			}
+			if (row >= lastRow) { return null; }
+			// A shorter last row still receives Down from the row above.
+			return group.ids[Math.min(localIndex + group.cols, group.ids.length - 1)] ?? null;
+		}
+
+		const order = gFlatIds;
+		if (order.length === 0) { return null; }
+		const index = DOMManager.navigationAnchorIndex(order);
+		if (index < 0) {
+			return backwards ? order[order.length - 1] : order[0];
+		}
+		const cols = DOMManager.flatColumns(contentElement);
+		if (direction === "left") { return index > 0 ? order[index - 1] : null; }
+		if (direction === "right") { return index + 1 < order.length ? order[index + 1] : null; }
+		if (direction === "up") { return index - cols >= 0 ? order[index - cols] : null; }
+		const row = Math.floor(index / cols);
+		const lastRow = Math.floor((order.length - 1) / cols);
+		if (row >= lastRow) { return null; }
+		return order[Math.min(index + cols, order.length - 1)];
+	}
+
+	/**
+	 * Scroll the selected row into view, then mount its window. The sticky
+	 * toolbar/list header covers the top of the viewport, so rows are aligned
+	 * below it rather than at the raw scroll position.
+	 */
+	static scrollItemIntoView(id, contentElement) {
+		if (!gView || !contentElement) { return; }
+		const contentTop = contentTopOf(contentElement);
+		const sticky = DOMManager.stickyOffset();
+		let top;
+		let height;
+		if (gView.viewMode === "recursive") {
+			const layout = DOMManager.groupLayout(contentElement);
+			for (const entry of layout.entries) {
+				if (entry.collapsed) { continue; }
+				const index = entry.group.imageIds.indexOf(id);
+				if (index < 0) { continue; }
+				const row = Math.floor(index / entry.cols);
+				top = contentTop + entry.top + GROUP_BAR_HEIGHT + GRID_PADDING + row * GRID_PITCH;
+				height = GRID_ROW_HEIGHT;
+				break;
+			}
+		} else {
+			const index = gFlatIds.indexOf(id);
+			if (index < 0) { return; }
+			const cols = DOMManager.flatColumns(contentElement);
+			top = contentTop + DOMManager.flatBasePadding()
+				+ Math.floor(index / cols) * DOMManager.flatPitch();
+			height = gViewMode === "list" ? LIST_ROW_HEIGHT : GRID_ROW_HEIGHT;
+		}
+		if (top === undefined) { return; }
+		const visibleTop = window.scrollY + sticky;
+		const visibleBottom = window.scrollY + window.innerHeight;
+		if (top < visibleTop) {
+			window.scrollTo(0, Math.max(0, top - sticky));
+		} else if (top + height > visibleBottom) {
+			window.scrollTo(0, Math.max(0, top + height - window.innerHeight));
+		}
+		DOMManager.renderView();
 	}
 
 	/** Mounted item elements, used by the marquee rectangle measurement. */
@@ -2041,6 +2215,7 @@ class EventListener {
 		}
 		gMarquee = null;
 		DOMManager.updateSelectionInfo();
+		DOMManager.notifySelectionChanged();
 	}
 
 	static selectAll() {
@@ -2049,6 +2224,30 @@ class EventListener {
 		EventListener.clearTextSelection();
 		DOMManager.setSelection(new Set(DOMManager.getItemOrder()));
 		gAnchorId = null;
+	}
+
+	/** Move the single selection one step in an arrow-key direction. */
+	static moveSelection(direction) {
+		if (!gView) { return; }
+		// Selecting with the keyboard is not a text gesture; drop a native
+		// selection left on a file name so Ctrl/Cmd+C keeps copying items.
+		EventListener.clearTextSelection();
+		// Arrow keys move the item selection even when a button (toolbar or a
+		// recursive folder bar) was clicked last; hand focus back to the
+		// document so Enter then acts on the selected item.
+		const active = document.activeElement;
+		if (active && active !== document.body && active.closest
+			&& active.closest("button, a")) {
+			active.blur();
+		}
+		const contentElement = document.querySelector(".gallery-content");
+		if (!contentElement) { return; }
+		const targetId = DOMManager.navigationTarget(direction, contentElement);
+		if (!targetId) { return; }
+		if (gSelection.size === 1 && gSelection.has(targetId)) { return; }
+		gAnchorId = targetId;
+		DOMManager.setSelection(new Set([targetId]));
+		DOMManager.scrollItemIntoView(targetId, contentElement);
 	}
 
 	/* ------------------------------ drag & drop ------------------------------ */
@@ -2732,6 +2931,27 @@ class EventListener {
 				}
 			}
 		}
+		// Plain arrows move the selection like Explorer. Modified arrows stay
+		// available for shortcuts (Alt/Cmd+Up navigates to the parent folder).
+		// Text fields and the path editor keep their native caret movement, and
+		// an open context menu handles its own Up/Down focus.
+		if (!event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey
+			&& !(target && target.closest && target.closest(
+				"input, select, textarea, .current-path, [contenteditable='true'], .context-menu"
+			))) {
+			const direction = event.key === "ArrowLeft" ? "left"
+				: event.key === "ArrowRight" ? "right"
+				: event.key === "ArrowUp" ? "up"
+				: event.key === "ArrowDown" ? "down" : "";
+			if (direction) {
+				// Keep the host from also scrolling/consuming the key.
+				event.stopPropagation();
+				event.preventDefault();
+				EventListener.moveSelection(direction);
+				return;
+			}
+		}
+
 		if (target && target.closest
 			&& target.closest("button, a, input, select, textarea, .current-path, [contenteditable='true']")) {
 			return;
