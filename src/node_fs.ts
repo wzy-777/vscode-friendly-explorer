@@ -73,6 +73,40 @@ export async function fastRename(source: vscode.Uri, destination: vscode.Uri): P
 }
 
 /**
+ * Rename an entry to a different case of the same path (Windows file systems,
+ * where name comparison ignores case). `fastRename` refuses because lstat()
+ * finds the destination, and `workspace.fs.rename` may report a conflict too;
+ * Node's rename changes the case in place.
+ */
+export async function fastCaseRename(source: vscode.Uri, destination: vscode.Uri): Promise<boolean> {
+	if (!isNativeFileUri(source) || !isNativeFileUri(destination)) { return false; }
+	if (source.fsPath.toLowerCase() !== destination.fsPath.toLowerCase()
+		|| source.fsPath === destination.fsPath) {
+		return false;
+	}
+	const fs = getNodeFs();
+	if (!fs) { return false; }
+	// A case-sensitive directory can hold two entries that differ only by
+	// case; realpath() resolves both to the on-disk name, so a genuinely
+	// different destination is refused instead of being overwritten.
+	try {
+		const [sourceReal, destinationReal] = await Promise.all([
+			fs.promises.realpath(source.fsPath),
+			fs.promises.realpath(destination.fsPath).catch(() => undefined),
+		]);
+		if (destinationReal !== undefined && destinationReal !== sourceReal) { return false; }
+	} catch {
+		return false;
+	}
+	try {
+		await fs.promises.rename(source.fsPath, destination.fsPath);
+		return true;
+	} catch {
+		return false; // let workspace.fs.rename report the failure
+	}
+}
+
+/**
  * Copy a regular file without overwriting. Folders, symlinks and special files
  * keep the workspace.fs path (folder copies are already parallel inside VS Code).
  */

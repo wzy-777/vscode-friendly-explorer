@@ -315,6 +315,9 @@ function initMessageListeners() {
 			case "POST.gallery.responseError":
 				DOMManager.handleError(message);
 				break;
+			case "POST.gallery.selectItem":
+				DOMManager.selectItem(message.itemId);
+				break;
 		}
 	});
 }
@@ -1191,6 +1194,14 @@ class DOMManager {
 		if (changed) { DOMManager.updateSelectionInfo(); }
 	}
 
+	/** Select a single id after the extension renamed an item (its id changed). */
+	static selectItem(itemId) {
+		if (typeof itemId !== "string" || !gView) { return; }
+		if (!gFolderSet.has(itemId) && !gImageSet.has(itemId)) { return; }
+		DOMManager.setSelection(new Set([itemId]));
+		gAnchorId = itemId;
+	}
+
 	static updateSelectionInfo() {
 		const selectionInfo = document.querySelector(".toolbar .selection-info");
 		const selectedCount = gSelection.size;
@@ -1647,6 +1658,16 @@ class EventListener {
 	}
 
 	static onContentDoubleClick(event) {
+		// Double-clicking the name edits it; elsewhere on the card still opens
+		// the file / enters the folder (Explorer-like F2 rename).
+		const nameElement = event.target.closest(".filename, .item-name, .list-row .col-name");
+		if (nameElement) {
+			const item = nameElement.closest(".gallery-item");
+			if (item) {
+				EventListener.renameItem(item.dataset.id);
+				return;
+			}
+		}
 		const folderBar = event.target.closest(".folder-bar");
 		if (folderBar) {
 			EventListener.navigate(folderBar.dataset.id);
@@ -2297,6 +2318,13 @@ class EventListener {
 					targetFolderId === undefined,
 				),
 			},
+			{
+				label: "Rename",
+				// Rename acts on one entry: the right-clicked item/folder, or
+				// the single selected item when the menu was opened on empty space.
+				disabled: revealId === undefined,
+				action: () => EventListener.renameItem(revealId),
+			},
 			{ separator: true },
 			{
 				label: "Copy Path",
@@ -2370,6 +2398,17 @@ class EventListener {
 			command: "POST.gallery.copyPaths",
 			ids,
 			relative: relative === true,
+		});
+	}
+
+	static renameItem(itemId) {
+		if (typeof itemId !== "string" || itemId.length === 0) { return; }
+		// Keep the spinner visible while the input box is open and the rename
+		// is running; metadata batches must not clear it.
+		DOMManager.beginOperation();
+		vscode.postMessage({
+			command: "POST.gallery.renameItem",
+			itemId,
 		});
 	}
 
@@ -2564,6 +2603,14 @@ class EventListener {
 		}
 		if (target && target.closest
 			&& target.closest("button, a, input, select, textarea, .current-path, [contenteditable='true']")) {
+			return;
+		}
+
+		if (event.key === "F2") {
+			event.preventDefault();
+			if (gSelection.size === 1) {
+				EventListener.renameItem([...gSelection][0]);
+			}
 			return;
 		}
 

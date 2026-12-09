@@ -201,6 +201,16 @@
                 "purpose": "FeatureInsight"
             }
         },
+        "wzy-777.friendly-explorer/gallery.messageListener.renameItem": {
+            "confirmed": {
+                "classification": "SystemMetaData",
+                "purpose": "FeatureInsight"
+            },
+            "isFolder": {
+                "classification": "SystemMetaData",
+                "purpose": "FeatureInsight"
+            }
+        },
         "wzy-777.friendly-explorer/gallery.messageListener.cutItems": {
             "itemCount": {
                 "classification": "SystemMetaData",

@@ -11,7 +11,7 @@ A Windows Explorer-style file manager for VS Code. Every file in the folder is l
 VS Code's built-in Explorer is optimized for source code, and the built-in image preview shows one image at a time. Friendly File Explorer turns a folder into a real file browser:
 
 - **See everything**: thumbnails for images; file-type icons for code, PDFs, archives, media, text, binaries, and generic files.
-- **Manage files in place**: `Ctrl/Cmd+Click`, `Shift+Click`, a drag selection rectangle, `Ctrl/Cmd+A`; drag items onto a folder to move them; delete with confirmation; right-click to create a **New Folder**.
+- **Manage files in place**: `Ctrl/Cmd+Click`, `Shift+Click`, a drag selection rectangle, `Ctrl/Cmd+A`; drag items onto a folder to move them; rename with `F2`, a double-click on the name, or the context menu; delete with confirmation; right-click to create a **New Folder**.
 - **Cut / Copy / Paste**: use `Ctrl/Cmd+X` / `Ctrl/Cmd+C` / `Ctrl/Cmd+V`, or right-click a file, folder, or multi-selection → **Cut** / **Copy**, then right-click the destination folder (or a recursive group header) → **Paste**. The keyboard paste targets the folder currently open in the gallery. Folder copies and moves are recursive. Conflicts abort with a message, and a folder cannot be pasted into itself. Cut items are dimmed until pasted.
 - **Reveal in Explorer**: right-click an item and choose **Reveal in VS Code Explorer** to select it in VS Code's built-in Explorer.
 - **Copy paths**: right-click an item or selection → **Copy Path** for native absolute paths ready to paste into a terminal (including remote / SSH hosts), or **Copy Relative Path** for paths relative to the folder currently open in the gallery. Multi-selections copy one path per line in view order.
@@ -38,7 +38,7 @@ VS Code's built-in Explorer is optimized for source code, and the built-in image
 
 1. Install from the [Visual Studio Marketplace](https://marketplace.visualstudio.com/items?itemName=wzy-777.friendly-explorer).
 2. Right-click a folder in the Explorer and choose **Open Friendly Explorer**, or press `Alt+G` while the Explorer has focus.
-3. Click to select; double-click an image to open it in the viewer, a folder to enter it, or any other file in its normal editor.
+3. Click to select; double-click an image to open it in the viewer, a folder to enter it, or any other file in its normal editor. Double-clicking the *name* (or pressing `F2`) renames the item instead.
 
 The gallery opens the workspace folder; use the path bar or the Up button to move around. `Backspace` / `Alt+Up` (`Cmd+Up` on macOS) goes to the parent folder, up to the file-system root.
 
@@ -50,6 +50,7 @@ The gallery opens the workspace folder; use the path bar or the Up button to mov
 - **Reveal**: right-click an item → **Reveal in VS Code Explorer** to select it in VS Code's Explorer.
 - **Copy paths**: right-click an item (or a selection) → **Copy Path** for the native absolute path, or **Copy Relative Path** for a path relative to the current gallery folder (`.` for the folder itself). On Windows, relative paths use backslashes; absolute paths work directly in a terminal on the machine hosting the files. Multiple items are copied one per line in view order.
 - **Copy a name**: drag across a displayed file or folder name and use `Ctrl/Cmd+C`. (Dragging from a name selects text; drag from the thumbnail or icon to move the item. With no text selected, `Ctrl/Cmd+C` copies the selected items instead.)
+- **Rename**: select one item and press `F2`, double-click its name, or right-click it (or a group header in Recursive view) → **Rename**. Files keep their extension out of the initial selection, existing names are never overwritten, and case-only renames are supported. The renamed item stays selected.
 - **Delete**: use the toolbar button or the `Delete` key, with a confirmation dialog. Local file systems use the system Trash / Recycle Bin where supported; remote and virtual file systems delete permanently.
 - **New Folder**: right-click the content area (or a folder / group header) and choose **New Folder**. The name is validated against the target file system.
 - **Refresh**: the current folder is watched and updates automatically; the toolbar button forces a rescan. If the open folder is deleted externally, the panel replaces the listing with a “folder no longer exists” message (Up still opens the parent) and recovers when the folder is re-created.

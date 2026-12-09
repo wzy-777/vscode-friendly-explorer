@@ -1,5 +1,9 @@
 # Change Log
 
+## [Unreleased]
+### Added
+- Rename files and folders: select one item and press `F2`, double-click its name, or use **Rename** in the context menu. The name is validated, existing names are never overwritten, files keep their extension out of the initial selection, and case-only renames (`photo.JPG` → `photo.jpg`) work. The renamed item stays selected afterwards.
+
 ## [1.6.4] - 2026-12-07
 ### Performance
 - Pasting and moving are faster on local and remote `file:` workspaces: regular-file copies now use Node's `fs.copyFile`, and moves/cut-paste use `fs.rename`, removing one file-service round-trip per item. A probe confirms Node fs and `workspace.fs` see the same resource first; folders, symlinks, cross-device moves, existing destinations, permission errors and virtual file systems keep the `workspace.fs` path.

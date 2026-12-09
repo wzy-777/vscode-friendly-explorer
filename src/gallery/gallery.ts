@@ -5,7 +5,7 @@ import { TImage, TImageGroup, TFolder, TSortValue, TSubfolder, TViewMode } from 
 import CustomSorter from './sorter';
 import HTMLProvider from '../html_provider';
 import { reporter } from '../telemetry';
-import { canUseFastFileOperations, fastCopyFile, fastRename } from '../node_fs';
+import { canUseFastFileOperations, fastCaseRename, fastCopyFile, fastRename } from '../node_fs';
 
 export let disposable: vscode.Disposable;
 
@@ -503,6 +503,10 @@ class GalleryWebview {
 
 			case "POST.gallery.createFolder":
 				await this.createFolder(message.parentFolderId, webview);
+				break;
+
+			case "POST.gallery.renameItem":
+				await this.renameItem(message.itemId, webview);
 				break;
 
 			case "POST.gallery.cutItems":
@@ -2071,6 +2075,115 @@ class GalleryWebview {
 			await vscode.window.showErrorMessage(
 				`Friendly File Explorer: "${name}" already exists in this folder.`
 			);
+		}
+	}
+
+	/** Rename a file or folder (including a recursive group header) in place. */
+	private async renameItem(itemId: unknown, webview: vscode.Webview) {
+		if (this.disposed) { return; }
+		const item = typeof itemId === "string"
+			? this.itemById.get(itemId) ?? this.groupById.get(itemId)?.group
+			: undefined;
+		if (!item) {
+			vscode.window.showErrorMessage(
+				"Friendly File Explorer: The selected item is no longer available. Please refresh and try again."
+			);
+			this.postError(webview);
+			return;
+		}
+		// Two-way containment = same folder (URI strings can differ in drive
+		// letter case between the workspace root and findFiles results).
+		if (utils.isEqualOrParentUri(item.uri, this.rootUri)
+			&& utils.isEqualOrParentUri(this.rootUri, item.uri)) {
+			vscode.window.showErrorMessage(
+				"Friendly File Explorer: The folder open in Friendly File Explorer cannot be renamed from here."
+			);
+			this.postError(webview);
+			return;
+		}
+
+		const parentUri = utils.getParentUri(item.uri);
+		if (!parentUri) { this.postError(webview); return; }
+		const isFolder = !("isImage" in item);
+		const name = item.name;
+		const windowsRules = utils.isWindowsFileUri(parentUri);
+		// Like Explorer, preselect the stem of a file name but the whole folder name.
+		const dotIndex = name.lastIndexOf('.');
+		const extensionStart = isFolder || dotIndex <= 0 ? name.length : dotIndex;
+		const prompt = `Rename ${isFolder ? "folder" : "file"} "${name}"`;
+		let suggestedName = name;
+
+		while (!this.disposed) {
+			const value = await vscode.window.showInputBox({
+				prompt,
+				value: suggestedName,
+				valueSelection: [0, suggestedName === name ? extensionStart : suggestedName.length],
+				validateInput: (input) => utils.validateFolderName(input, windowsRules),
+			});
+			if (value === undefined) {
+				reporter.sendTelemetryEvent("gallery.messageListener.renameItem", {
+					"confirmed": "false",
+					"isFolder": isFolder.toString(),
+				});
+				this.postError(webview);
+				return;
+			}
+
+			const newName = value.trim();
+			if (newName === name) { this.postError(webview); return; }
+
+			const destination = vscode.Uri.joinPath(parentUri, newName);
+			// A case-only rename targets the same entry; stat() would report the
+			// source as an existing conflict, so compare names instead.
+			const caseOnly = utils.fileNameKey(parentUri, newName)
+				=== utils.fileNameKey(parentUri, name);
+			if (!caseOnly) {
+				try {
+					await vscode.workspace.fs.stat(destination);
+					// Never overwrite: ask again with the conflicting name kept.
+					suggestedName = newName;
+					await vscode.window.showErrorMessage(
+						`Friendly File Explorer: "${newName}" already exists in this folder.`
+					);
+					continue;
+				} catch {
+					// destination is free
+				}
+			}
+
+			this.expectWatcherChange(item.uri, isFolder, "delete");
+			this.expectWatcherChange(destination, isFolder, "create", false);
+			try {
+				const useFastPath = await canUseFastFileOperations(parentUri);
+				const renamed = caseOnly
+					? await fastCaseRename(item.uri, destination)
+					: useFastPath && await fastRename(item.uri, destination);
+				if (!renamed) {
+					await vscode.workspace.fs.rename(item.uri, destination, { overwrite: false });
+				}
+			} catch (error) {
+				reporter.sendTelemetryEvent("gallery.messageListener.renameItem", {
+					"confirmed": "true",
+					"isFolder": isFolder.toString(),
+				});
+				this.showError(error);
+				this.postError(webview);
+				return;
+			}
+
+			reporter.sendTelemetryEvent("gallery.messageListener.renameItem", {
+				"confirmed": "true",
+				"isFolder": isFolder.toString(),
+			});
+			await this.refresh(webview);
+			// The id is a URI hash, so it changes with the name; select the new one.
+			if (!this.disposed) {
+				webview.postMessage({
+					command: "POST.gallery.selectItem",
+					itemId: utils.hash256(destination.toString()),
+				});
+			}
+			return;
 		}
 	}
 
