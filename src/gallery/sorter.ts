@@ -29,6 +29,9 @@ export default class CustomSorter {
         return a.statsLoaded ? -1 : 1;
     }
 
+    /** Same ordering as the argument-less localeCompare(), built once. */
+    private readonly pathComparator = new Intl.Collator();
+
     constructor() {
         this.sortType = [
             "localeMatcher",
@@ -79,17 +82,28 @@ export default class CustomSorter {
         this.ascending = ascending ?? this.ascending;
 
         const byName = (a: { name: string }, b: { name: string }) => this.comparator(a.name, b.name);
-        return [...groups]
-            .sort((a, b) => a.path.localeCompare(b.path))
-            .map(group => {
-                // Keep the group object identity: folder metadata is applied
-                // asynchronously by id, and cloning here would orphan stat
-                // results that arrive while an in-flight sort replaces the
-                // array (the bars would lose Modified/Created for the rest of
-                // the generation).
-                group.images = [...group.images].sort(this.getFileComparator(byName));
-                return group;
-            });
+        const ordered = [...groups];
+        // readRecursiveGroups() already returns groups in path order, so only
+        // pay for the sort when a caller hands us a shuffled array.
+        let isOrdered = true;
+        for (let i = 1; i < ordered.length; i++) {
+            if (this.pathComparator.compare(ordered[i - 1].path, ordered[i].path) > 0) {
+                isOrdered = false;
+                break;
+            }
+        }
+        if (!isOrdered) {
+            ordered.sort((a, b) => this.pathComparator.compare(a.path, b.path));
+        }
+        return ordered.map(group => {
+            // Keep the group object identity: folder metadata is applied
+            // asynchronously by id, and cloning here would orphan stat
+            // results that arrive while an in-flight sort replaces the
+            // array (the bars would lose Modified/Created for the rest of
+            // the generation).
+            group.images = [...group.images].sort(this.getFileComparator(byName));
+            return group;
+        });
     }
 
     private getFolderComparator(byName: (a: TSubfolder, b: TSubfolder) => number) {

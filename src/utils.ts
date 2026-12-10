@@ -29,12 +29,16 @@ function getNonce() {
 }
 export const nonce = getNonce();
 
+let cachedImageExtensions: string[] | undefined;
+
 export function getImageExtensions() {
+	if (cachedImageExtensions) { return cachedImageExtensions; }
 	const pattern = packageJSON.contributes.customEditors[0].selector[0].filenamePattern;
 	const regex = /(?<=\{)(.*?)(?=\})/g;
 	const match = pattern.match(regex)[0];
-	const imageExtensions: string[] = match.split(',');
-	return imageExtensions;
+	const extensions: string[] = match.split(',');
+	cachedImageExtensions = extensions;
+	return extensions;
 }
 
 /**
@@ -133,8 +137,22 @@ export function matchesScanExclude(relativePath: string, patterns: readonly stri
 	});
 }
 
+/**
+ * Entries are identified by a SHA-256 prefix of their URI, which makes id
+ * hashing run once per entry on every refresh. It is a pure function, so cache
+ * results; the bounded cache is cleared as a whole instead of tracking LRU.
+ */
+const HASH_CACHE_LIMIT = 100_000;
+const hashCache = new Map<string, string>();
+
 export function hash256(str: string, truncate = 16) {
-	return 'H' + crypto.createHash('sha256').update(str).digest('hex').substring(0, truncate);
+	const key = `${truncate}|${str}`;
+	const cached = hashCache.get(key);
+	if (cached !== undefined) { return cached; }
+	const id = 'H' + crypto.createHash('sha256').update(str).digest('hex').substring(0, truncate);
+	if (hashCache.size >= HASH_CACHE_LIMIT) { hashCache.clear(); }
+	hashCache.set(key, id);
+	return id;
 }
 
 export function escapeHtml(value: unknown) {
@@ -452,6 +470,9 @@ export type TStatResult = {
 	stat?: vscode.FileStat, // undefined when the entry disappeared or could not be read
 };
 
+/** Read one entry's metadata; resolves to undefined when it disappeared. */
+export type TStatFn = (uri: vscode.Uri) => Promise<vscode.FileStat | undefined>;
+
 /**
  * Stat entries with bounded concurrency and optional cancellation. Results are
  * delivered in batches (plus a final `done` batch) so callers can stream
@@ -460,9 +481,16 @@ export type TStatResult = {
 export async function statAll(
 	targets: TStatTarget[],
 	onBatch: (results: TStatResult[], done: boolean) => void,
-	options: { concurrency?: number, batchSize?: number, isCancelled?: () => boolean } = {},
+	options: {
+		concurrency?: number,
+		batchSize?: number,
+		isCancelled?: () => boolean,
+		/** Optional faster stat (e.g. Node fs on a trusted local/remote host). */
+		stat?: TStatFn,
+	} = {},
 ) {
 	const isCancelled = options.isCancelled ?? (() => false);
+	const statFn = options.stat ?? (async (uri: vscode.Uri) => vscode.workspace.fs.stat(uri));
 	if (targets.length === 0) {
 		onBatch([], true);
 		return;
@@ -489,7 +517,7 @@ export async function statAll(
 			const target = targets[index];
 			let stat: vscode.FileStat | undefined;
 			try {
-				stat = await vscode.workspace.fs.stat(target.uri);
+				stat = await statFn(target.uri);
 			} catch {
 				stat = undefined; // the entry may have disappeared while scanning
 			}
@@ -557,6 +585,9 @@ export async function readFolder(folderUri: vscode.Uri): Promise<TFolder> {
 	};
 }
 
+/** Default collation; same ordering as the argument-less localeCompare(). */
+const pathCollator = new Intl.Collator();
+
 /**
  * Recursively collect all files under `rootUri`, grouped by their containing
  * folder. Groups are returned in path order (files are sorted by the sorter
@@ -578,22 +609,24 @@ export async function readRecursiveGroups(
 		token,
 	);
 	const imageExtensions = new Set(getImageExtensions().map(ext => ext.toLowerCase()));
+	// Index by normalized parent path: every file in one folder shares the same
+	// folder URI/id, so it is built and hashed once instead of per file.
 	const groups = new Map<string, TImageGroup>();
 
 	for (const fileUri of fileUris) {
 		// getParentFolderPath() keeps the trailing slash on a drive root:
 		// dirname("/c:/notes.png") is "/c:", and Uri.fsPath would turn that
 		// into the drive-relative "c:" instead of the drive root "c:\".
-		const folderUri = fileUri.with({
-			path: getParentFolderPath(fileUri.path),
-			query: '',
-			fragment: '',
-		});
-		const folderId = hash256(folderUri.toString());
-		let group = groups.get(folderId);
+		const parentPath = getParentFolderPath(fileUri.path);
+		let group = groups.get(parentPath);
 		if (!group) {
+			const folderUri = fileUri.with({
+				path: parentPath,
+				query: '',
+				fragment: '',
+			});
 			group = {
-				id: folderId,
+				id: hash256(folderUri.toString()),
 				uri: folderUri,
 				path: folderUri.path,
 				name: getUriName(folderUri),
@@ -602,7 +635,7 @@ export async function readRecursiveGroups(
 				statsLoaded: false,
 				images: [],
 			};
-			groups.set(folderId, group);
+			groups.set(parentPath, group);
 		}
 
 		const name = path.posix.basename(fileUri.path);
@@ -620,7 +653,7 @@ export async function readRecursiveGroups(
 		});
 	}
 
-	return [...groups.values()].sort((a, b) => a.path.localeCompare(b.path));
+	return [...groups.values()].sort((a, b) => pathCollator.compare(a.path, b.path));
 }
 
 /** A TFolder with no direct contents; the recursive view only needs its root name/path. */

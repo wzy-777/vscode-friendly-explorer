@@ -49,6 +49,38 @@ export async function canUseFastFileOperations(target: vscode.Uri): Promise<bool
 }
 
 /**
+ * Metadata for one entry through Node fs. Only safe after
+ * `canUseFastFileOperations()` confirmed Node fs and `workspace.fs` see the
+ * same resource; callers must fall back to `workspace.fs.stat` when this
+ * resolves to undefined. Field semantics match VS Code's disk provider
+ * (integer millisecond mtime/ctime).
+ *
+ * VS Code's `FileStat.ctime` is the creation time and its disk provider reads
+ * `stat.birthtime`; Node's `stat.ctime` is the inode change time and must not
+ * be used here.
+ */
+export async function fastStat(uri: vscode.Uri): Promise<vscode.FileStat | undefined> {
+	if (!isNativeFileUri(uri)) { return undefined; }
+	const fs = getNodeFs();
+	if (!fs) { return undefined; }
+	try {
+		const stat = await fs.promises.stat(uri.fsPath);
+		let type = vscode.FileType.Unknown;
+		if (stat.isFile()) { type = vscode.FileType.File; }
+		else if (stat.isDirectory()) { type = vscode.FileType.Directory; }
+		else if (stat.isSymbolicLink()) { type = vscode.FileType.SymbolicLink; }
+		return {
+			type,
+			ctime: stat.birthtime.getTime(),
+			mtime: stat.mtime.getTime(),
+			size: stat.size,
+		};
+	} catch {
+		return undefined;
+	}
+}
+
+/**
  * Rename without overwriting. Returns false when the caller must fall back to
  * `workspace.fs.rename` (destination exists, cross-device, permissions, or a
  * virtual/same-path-mismatch environment). The destination check narrows the

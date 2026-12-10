@@ -5,7 +5,7 @@ import * as os from 'os';
 import * as path from 'path';
 
 import * as utils from '../../utils';
-import { canUseFastFileOperations, fastCopyFile, fastRename } from '../../node_fs';
+import { canUseFastFileOperations, fastCopyFile, fastRename, fastStat } from '../../node_fs';
 
 suite('wzy-777.friendly-explorer: Extension Test Suite', () => {
 	vscode.window.showInformationMessage('Start all tests.');
@@ -206,6 +206,42 @@ suite('wzy-777.friendly-explorer: Extension Test Suite', () => {
 			assert.isTrue(await fastRename(source, moved));
 			assert.isFalse(await fastRename(moved, copy), 'destination exists');
 			assert.strictEqual(await fs.promises.readFile(moved.fsPath, 'utf8'), 'hello');
+		} finally {
+			await fs.promises.rm(dir, { recursive: true, force: true });
+		}
+	});
+
+	test('node_fs fastStat matches workspace.fs.stat fields', async () => {
+		const dir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'fexp-stat-'));
+		try {
+			const file = vscode.Uri.file(path.join(dir, 'stat.txt'));
+			const folder = vscode.Uri.file(path.join(dir, 'sub'));
+			await fs.promises.writeFile(file.fsPath, 'hello stat');
+			await fs.promises.mkdir(folder.fsPath);
+			// Touch after a short delay: Node's ctime (inode change time) then
+			// differs from birthtime, which VS Code reports as FileStat.ctime.
+			await new Promise(resolve => setTimeout(resolve, 50));
+			const touched = new Date(Date.now() - 60_000);
+			await fs.promises.utimes(file.fsPath, touched, touched);
+
+			const expectedFile = await vscode.workspace.fs.stat(file);
+			const actualFile = await fastStat(file);
+			assert.isDefined(actualFile);
+			const fileStat = actualFile!;
+			assert.strictEqual(fileStat.type & vscode.FileType.File, vscode.FileType.File);
+			assert.strictEqual(fileStat.size, expectedFile.size);
+			assert.strictEqual(fileStat.mtime, expectedFile.mtime);
+			assert.strictEqual(fileStat.ctime, expectedFile.ctime);
+
+			const expectedFolder = await vscode.workspace.fs.stat(folder);
+			const actualFolder = await fastStat(folder);
+			assert.isDefined(actualFolder);
+			const folderStat = actualFolder!;
+			assert.strictEqual(folderStat.type & vscode.FileType.Directory, vscode.FileType.Directory);
+			assert.strictEqual(folderStat.mtime, expectedFolder.mtime);
+			assert.strictEqual(folderStat.ctime, expectedFolder.ctime);
+
+			assert.isUndefined(await fastStat(vscode.Uri.file(path.join(dir, 'missing.txt'))));
 		} finally {
 			await fs.promises.rm(dir, { recursive: true, force: true });
 		}

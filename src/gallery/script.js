@@ -526,16 +526,20 @@ class DOMManager {
 		DOMManager.pruneSelection();
 		DOMManager.updateToolbar();
 
-		// Render once so the virtual spacers restore the full scroll height,
-		// otherwise scrollTo() would be clamped on the just-emptied container.
-		DOMManager.renderView();
 		if (rootChanged || queryChanged) {
+			// The reset position (0) is always reachable, even in the just-emptied
+			// container, so jump first and mount only the top window once. The
+			// spacer note below matters when restoring an anchor.
 			window.scrollTo(0, 0);
-			// Make sure the mounted window matches the reset scroll position.
 			DOMManager.renderView();
-		} else if (anchor && DOMManager.restoreAnchor(anchor)) {
-			// The first render mounted the top window; mount the anchor window.
+		} else {
+			// Render once so the virtual spacers restore the full scroll height,
+			// otherwise restoring the anchor would be clamped on the emptied container.
 			DOMManager.renderView();
+			if (anchor && DOMManager.restoreAnchor(anchor)) {
+				// The first render mounted the top window; mount the anchor window.
+				DOMManager.renderView();
+			}
 		}
 	}
 

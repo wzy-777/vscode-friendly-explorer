@@ -6,7 +6,7 @@ import CustomSorter from './sorter';
 import HTMLProvider from '../html_provider';
 import { reporter } from '../telemetry';
 import { t } from '../i18n';
-import { canUseFastFileOperations, fastCaseRename, fastCopyFile, fastRename } from '../node_fs';
+import { canUseFastFileOperations, fastCaseRename, fastCopyFile, fastRename, fastStat } from '../node_fs';
 import { prepareLinkedViewer, revealLinkedViewer, showLinkedImage } from '../viewer/viewer';
 
 export let disposable: vscode.Disposable;
@@ -146,8 +146,19 @@ class GalleryWebview {
 	private pendingStatIds = new Map<string, number>();
 	/** Tracks the one full-stat pass allowed per generation (used only by size/date sorting). */
 	private statsRun: { generation: number, done: boolean } | undefined;
-	private statsPreviousMtimes = new Map<string, number>();
 	private statsChangedUris = new Set<string>();
+	/**
+	 * Every watcher-reported URI (create/delete/change) since the last scan.
+	 * Metadata reuse must skip these: a create event can replace a file in
+	 * place (atomic save), so it is not safe evidence that a file is unchanged.
+	 */
+	private dirtyWatcherUris = new Set<string>();
+	/** Guards the async fast-path probe so one full-stat pass starts per generation. */
+	private statsProbe: { generation: number } | undefined;
+	/** Cached active counts for watcher telemetry; invalidated by contentsGeneration. */
+	private activeCountsCache: { generation: number, folders: number, imageCount: number, fileCount: number } | undefined;
+	/** Cached fast-path probe. Only successful probes are kept; failures are retried. */
+	private fastOperationsProbe: { key: string, usable: boolean } | undefined;
 	/** Cut/Copy clipboard; stored as URIs so navigating does not invalidate it. */
 	private clipboard: { items: TClipboardItem[], isCut: boolean } | undefined;
 	private pasteInProgress = false;
@@ -159,16 +170,19 @@ class GalleryWebview {
 		expires: number,
 		changeTypes: Set<TWatcherChangeType>,
 	}>();
-	private expectedWatcherFolders: Array<{
+	private expectedWatcherFolders = new Map<string, {
 		uri: vscode.Uri,
 		expires: number,
 		changeTypes: Set<TWatcherChangeType>,
 		/** Whether descendant events belong to the same operation (folder delete/move source). */
 		matchDescendants: boolean,
-	}> = [];
+	}>();
 	private lastExpectedWatcherPrune = 0;
 	/** files.exclude + search.exclude patterns used by the recursive scan; watcher events under them are ignored. */
 	private scanExcludePatterns: string[] = [];
+	/** Cached for the watcher's lifetime; rebuilt by createFileWatcher(). */
+	private watcherExcludeWindows = process.platform === 'win32';
+	private watcherExcludeRootPath = '';
 	/** Latest single image selection, replayed when a viewer finishes linking. */
 	private lastSelectedImage: { uri: vscode.Uri, name: string } | undefined;
 
@@ -248,6 +262,82 @@ class GalleryWebview {
 		return this.contents?.subfolders.length ?? 0;
 	}
 
+	/** Counts for telemetry. Cached until the committed listing changes. */
+	private getActiveCounts() {
+		const generation = this.contentsGeneration;
+		if (this.activeCountsCache?.generation === generation) { return this.activeCountsCache; }
+		const counts = countFiles(this.getActiveImages());
+		const cached = {
+			generation,
+			folders: this.getActiveFolderCount(),
+			imageCount: counts.imageCount,
+			fileCount: counts.fileCount,
+		};
+		this.activeCountsCache = cached;
+		return cached;
+	}
+
+	/**
+	 * Probe whether Node fs can be used on this host. The answer is an
+	 * environment property (local window or remote extension host), so a
+	 * successful probe is reused for the panel's lifetime; a failed probe is
+	 * retried later instead of pinning the slow path forever.
+	 */
+	private async canUseFastOperations(uri: vscode.Uri) {
+		if (uri.scheme !== 'file') { return false; }
+		const key = `${uri.scheme}|${uri.authority}`;
+		if (this.fastOperationsProbe?.key === key) { return this.fastOperationsProbe.usable; }
+		const usable = await canUseFastFileOperations(uri);
+		if (usable) { this.fastOperationsProbe = { key, usable: true }; }
+		return usable;
+	}
+
+	/** Snapshot loaded file metadata so a refresh can reuse it for unchanged files. */
+	private snapshotFileStats() {
+		const stats = new Map<string, { uri: string, size: number, mtime: number, ctime: number }>();
+		for (const image of this.getActiveImages()) {
+			if (image.statsLoaded) {
+				stats.set(image.id, {
+					uri: image.uri.toString(),
+					size: image.size,
+					mtime: image.mtime,
+					ctime: image.ctime,
+				});
+			}
+		}
+		return stats;
+	}
+
+	/** Windows file paths are case-insensitive; watcher URIs may differ in case. */
+	private static watcherUriKey(value: string | vscode.Uri) {
+		const text = typeof value === 'string' ? value : value.toString();
+		return typeof process !== 'undefined' && process.platform === 'win32'
+			? text.toLowerCase()
+			: text;
+	}
+
+	/**
+	 * Reuse metadata for files whose id/URI survived the scan. A file whose URI
+	 * changed (rename/move) has a new id and is not matched. Files the watcher
+	 * reported in any way (create/delete/change) are deliberately not reused.
+	 */
+	private restoreFileStats(
+		images: TImage[],
+		previous: Map<string, { uri: string, size: number, mtime: number, ctime: number }>,
+		changedUris: Set<string>,
+		dirtyUris: Set<string>,
+	) {
+		for (const image of images) {
+			const old = previous.get(image.id);
+			if (!old || old.uri !== image.uri.toString() || changedUris.has(old.uri)) { continue; }
+			if (dirtyUris.has(GalleryWebview.watcherUriKey(old.uri))) { continue; }
+			image.size = old.size;
+			image.mtime = old.mtime;
+			image.ctime = old.ctime;
+			image.statsLoaded = true;
+		}
+	}
+
 	private findImageById(itemId: unknown) {
 		return this.getActiveImages().find(image => image.id === itemId);
 	}
@@ -307,7 +397,6 @@ class GalleryWebview {
 			this.contents = this.sortFolder(folder);
 			this.contentsGeneration = generation;
 			this.rootMissing = false;
-			this.statsPreviousMtimes = new Map();
 			this.statsChangedUris = new Set();
 			this.pendingStatIds.clear();
 
@@ -643,11 +732,11 @@ class GalleryWebview {
 	}
 
 	private sendContentTelemetry(telemetryPrefix: string) {
-		const counts = countFiles(this.getActiveImages());
+		const counts = this.getActiveCounts();
 		// Size statistics are reported by gallery.statsLoaded once the stat
 		// pass finishes; they are unknown at first-content time.
 		reporter.sendTelemetryEvent(`${telemetryPrefix}.requestContentDOMs`, {}, {
-			"folderCount": this.getActiveFolderCount(),
+			"folderCount": counts.folders,
 			"imageCount": counts.imageCount,
 			"fileCount": counts.fileCount,
 		});
@@ -819,7 +908,7 @@ class GalleryWebview {
 		this.statVisibleItems(webview, statTargets, this.contentGeneration);
 	}
 
-	private async refresh(webview: vscode.Webview) {
+	private async refresh(webview: vscode.Webview, reuseStats = false) {
 		if (this.disposed) { return; }
 		// Let user navigation win: defer the rescan until the queue drains.
 		if (this.navigationPending > 0) {
@@ -831,6 +920,10 @@ class GalleryWebview {
 			return;
 		}
 		this.refreshing = true;
+		// An explicit scan supersedes a debounced watcher scan for the same
+		// changes; if this scan fails, re-arm that retry below.
+		const hadPendingRefresh = this.refreshTimer !== undefined;
+		this.clearScheduledRefresh();
 		const generation = ++this.contentGeneration;
 		// A successful scan after a missing root must rebuild the watchers: the
 		// old ones were bound to a folder that no longer existed.
@@ -844,16 +937,18 @@ class GalleryWebview {
 		// are collected in a fresh set and trigger the next refresh.
 		const changedSnapshot = this.changedUris;
 		this.changedUris = new Set();
+		const dirtySnapshot = this.dirtyWatcherUris;
+		this.dirtyWatcherUris = new Set();
+		const previousStats = reuseStats ? this.snapshotFileStats() : undefined;
 		const restoreChanged = () => {
 			for (const uri of changedSnapshot) { this.changedUris.add(uri); }
+			for (const key of dirtySnapshot) { this.dirtyWatcherUris.add(key); }
 		};
 		const isStale = () => this.disposed
 			|| generation !== this.contentGeneration
 			|| recursive !== (this.viewMode === "recursive")
 			|| rootUri.toString() !== this.rootUri.toString();
 		try {
-			const previousMtimes = this.getPreviousImageMtimes();
-			this.statsPreviousMtimes = previousMtimes;
 			this.statsChangedUris = changedSnapshot;
 			if (recursive) {
 				const groups = await utils.readRecursiveGroups(rootUri, token);
@@ -864,6 +959,11 @@ class GalleryWebview {
 					await GalleryWebview.throwIfRootMissing(rootUri);
 				}
 				if (isStale()) { restoreChanged(); return; }
+				if (previousStats) {
+					for (const group of groups) {
+						this.restoreFileStats(group.images, previousStats, changedSnapshot, dirtySnapshot);
+					}
+				}
 				this.recursiveGroups = this.customSorter.sortRecursive(groups);
 				this.contentsGeneration = generation;
 				this.rootMissing = false;
@@ -873,6 +973,9 @@ class GalleryWebview {
 			} else {
 				const folder = await utils.readFolder(rootUri);
 				if (isStale()) { restoreChanged(); return; }
+				if (previousStats) {
+					this.restoreFileStats(folder.images, previousStats, changedSnapshot, dirtySnapshot);
+				}
 				this.contents = this.sortFolder(folder);
 				this.contentsGeneration = generation;
 				this.rootMissing = false;
@@ -897,6 +1000,9 @@ class GalleryWebview {
 						this.resyncAfterFailedScan(webview, generation);
 					}
 				}
+				// The cancelled watcher scan was the only retry for a
+				// create/delete event; reschedule it now that this failed.
+				if (hadPendingRefresh) { this.scheduleRefresh(); }
 				this.showError(error);
 			}
 		} finally {
@@ -905,21 +1011,13 @@ class GalleryWebview {
 		}
 	}
 
-	private getPreviousImageMtimes() {
-		const mtimes = new Map<string, number>();
-		for (const image of this.getActiveImages()) {
-			if (image.statsLoaded) { mtimes.set(image.id, image.mtime); }
-		}
-		return mtimes;
-	}
-
 	/**
 	 * A full stat pass is only needed when the active sort depends on it.
 	 * Normal browsing stats just the items that enter the viewport.
 	 */
 	private startStatsIfNeeded(webview: vscode.Webview, generation: number) {
 		if (!this.isStatDependentSort(this.customSorter.valueName)) { return; }
-		this.startStatsAll(webview, generation);
+		void this.startStatsAll(webview, generation).catch(error => this.showError(error));
 	}
 
 	/**
@@ -927,12 +1025,13 @@ class GalleryWebview {
 	 * expensive path used only for size/date sorting, where a globally correct
 	 * order is impossible without all sizes or timestamps.
 	 */
-	private startStatsAll(webview: vscode.Webview, generation: number) {
+	private async startStatsAll(webview: vscode.Webview, generation: number) {
 		if (this.disposed || generation !== this.contentGeneration) { return; }
 		// The listing for this generation must be committed; otherwise this pass
 		// would snapshot the previous generation's objects and poison statsRun.
 		if (this.contentsGeneration !== generation) { return; }
 		if (this.statsRun && this.statsRun.generation === generation) { return; }
+		if (this.statsProbe?.generation === generation) { return; }
 
 		const viewMode = this.viewMode;
 		const images = this.getActiveImages();
@@ -944,18 +1043,41 @@ class GalleryWebview {
 		const imageById = new Map(images.map(image => [image.id, image]));
 		const folderById = new Map(folders.map(folder => [folder.id, folder]));
 		const startedAt = Date.now();
-		this.statsRun = { generation, done: false };
 
-		if (images.every(image => image.statsLoaded)
-			&& folders.every(folder => folder.statsLoaded)) {
+		// Entries that already carry metadata never need to be statted again in
+		// this generation (their values cannot change without a new scan).
+		const pendingImages = images.filter(image => !image.statsLoaded);
+		const pendingFolders = folders.filter(folder => !folder.statsLoaded);
+		if (pendingImages.length === 0 && pendingFolders.length === 0) {
 			this.statsRun = { generation, done: true };
 			this.finishStatsPass(webview, generation, viewMode, images, folders, startedAt);
 			return;
 		}
 
+		// Probe before claiming statsRun so statVisibleItems can keep filling
+		// the viewport while the (possibly slow) probe is in flight.
+		this.statsProbe = { generation };
+		let useFastStat = false;
+		try {
+			useFastStat = await this.canUseFastOperations(this.rootUri);
+		} finally {
+			if (this.statsProbe?.generation === generation) { this.statsProbe = undefined; }
+		}
+		if (this.disposed || generation !== this.contentGeneration) {
+			if (this.statsRun?.generation === generation) { this.statsRun = undefined; }
+			return;
+		}
+		this.statsRun = { generation, done: false };
+
+		// Use Node fs for the bulk pass when the probe trusts it. Individual
+		// entries still fall back to workspace.fs.stat on any Node error.
+		const stat = useFastStat
+			? async (uri: vscode.Uri) => (await fastStat(uri)) ?? await vscode.workspace.fs.stat(uri)
+			: undefined;
+
 		const targets: utils.TStatTarget[] = [
-			...images.map(image => ({ id: image.id, kind: "image" as const, uri: image.uri })),
-			...folders.map(folder => ({ id: folder.id, kind: "folder" as const, uri: folder.uri })),
+			...pendingImages.map(image => ({ id: image.id, kind: "image" as const, uri: image.uri })),
+			...pendingFolders.map(folder => ({ id: folder.id, kind: "folder" as const, uri: folder.uri })),
 		];
 		const isCancelled = () => this.disposed || generation !== this.contentGeneration;
 
@@ -978,6 +1100,7 @@ class GalleryWebview {
 			concurrency: STAT_CONCURRENCY,
 			batchSize: STAT_BATCH_SIZE,
 			isCancelled,
+			stat,
 		}).catch(error => this.showError(error));
 	}
 
@@ -1093,8 +1216,7 @@ class GalleryWebview {
 				if (!image) { continue; }
 				// Known mtimes survive scans whose stat pass was interrupted,
 				// so an external edit is still detected on the next refresh.
-				const previousMtime = this.statsPreviousMtimes.get(image.id)
-					?? this.knownMtimes.get(image.id);
+				const previousMtime = this.knownMtimes.get(image.id);
 				image.size = result.stat.size;
 				image.mtime = result.stat.mtime;
 				image.ctime = result.stat.ctime;
@@ -1133,7 +1255,6 @@ class GalleryWebview {
 		const token = this.beginScan();
 		const recursive = this.viewMode === "recursive";
 		const changedSnapshot = new Set(this.changedUris);
-		const previousMtimes = this.getPreviousImageMtimes();
 		this.clearScheduledRefresh();
 
 		let folder: TFolder;
@@ -1200,7 +1321,6 @@ class GalleryWebview {
 		this.rootMissing = false;
 		// Search is per-folder; browsing elsewhere starts from the full listing.
 		this.searchQuery = "";
-		this.statsPreviousMtimes = previousMtimes;
 		this.statsChangedUris = changedSnapshot;
 		this.pendingStatIds.clear();
 		this.panel.title = this.title();
@@ -1258,8 +1378,10 @@ class GalleryWebview {
 				if (entry.expires < now) { this.expectedWatcherUris.delete(key); }
 			}
 		}
-		if (this.expectedWatcherFolders.length > 0) {
-			this.expectedWatcherFolders = this.expectedWatcherFolders.filter(entry => entry.expires >= now);
+		if (this.expectedWatcherFolders.size > 0) {
+			for (const [key, entry] of this.expectedWatcherFolders) {
+				if (entry.expires < now) { this.expectedWatcherFolders.delete(key); }
+			}
 		}
 	}
 
@@ -1284,16 +1406,15 @@ class GalleryWebview {
 		const expires = now + EXPECTED_WATCHER_EVENT_TTL;
 
 		if (isFolder) {
-			const existing = this.expectedWatcherFolders.find(
-				entry => entry.expires >= now && entry.uri.toString() === uri.toString()
-			);
-			if (existing) {
+			const key = uri.toString();
+			const existing = this.expectedWatcherFolders.get(key);
+			if (existing && existing.expires >= now) {
 				existing.changeTypes.add(changeType);
 				existing.expires = expires;
 				existing.matchDescendants = existing.matchDescendants || matchDescendants;
 				return;
 			}
-			this.expectedWatcherFolders.push({
+			this.expectedWatcherFolders.set(key, {
 				uri,
 				expires,
 				changeTypes: new Set([changeType]),
@@ -1316,23 +1437,28 @@ class GalleryWebview {
 	private isExpectedWatcherChange(uri: vscode.Uri, changeType: TWatcherChangeType) {
 		const now = Date.now();
 		this.pruneExpectedWatcherChanges(now);
-		const entry = this.expectedWatcherUris.get(uri.toString());
+		const key = uri.toString();
+		const entry = this.expectedWatcherUris.get(key);
 		if (entry && entry.expires >= now && entry.changeTypes.has(changeType)) { return true; }
-		return this.expectedWatcherFolders.some(folder =>
-			folder.expires >= now
-			&& folder.changeTypes.has(changeType)
-			&& (folder.uri.toString() === uri.toString()
-				|| (folder.matchDescendants && utils.isEqualOrParentUri(uri, folder.uri)))
-		);
+		// A folder's own event (matchDescendants=false, e.g. a move destination).
+		const folderEntry = this.expectedWatcherFolders.get(key);
+		if (folderEntry && folderEntry.expires >= now && folderEntry.changeTypes.has(changeType)) {
+			return true;
+		}
+		// Descendants of a folder whose whole subtree moved/disappeared.
+		for (const folder of this.expectedWatcherFolders.values()) {
+			if (folder.expires < now || !folder.matchDescendants
+				|| !folder.changeTypes.has(changeType)) { continue; }
+			if (utils.isEqualOrParentUri(uri, folder.uri)) { return true; }
+		}
+		return false;
 	}
 
 	/** Whether a watcher event is under a files.exclude / search.exclude path. */
 	private isExcludedWatcherPath(uri: vscode.Uri) {
 		if (this.scanExcludePatterns.length === 0) { return false; }
-		const windows = process.platform === 'win32';
-		const rootPath = windows ? this.rootUri.path.toLowerCase() : this.rootUri.path;
-		const eventPath = windows ? uri.path.toLowerCase() : uri.path;
-		const relative = path.posix.relative(rootPath, eventPath);
+		const eventPath = this.watcherExcludeWindows ? uri.path.toLowerCase() : uri.path;
+		const relative = path.posix.relative(this.watcherExcludeRootPath, eventPath);
 		if (!relative || relative.startsWith('..')) { return false; }
 		return utils.matchesScanExclude(relative, this.scanExcludePatterns);
 	}
@@ -1348,6 +1474,10 @@ class GalleryWebview {
 		const recursive = this.viewMode === "recursive";
 		const pattern = recursive ? '**/*' : '*';
 		this.scanExcludePatterns = recursive ? utils.getScanExcludePatterns() : [];
+		this.watcherExcludeWindows = process.platform === 'win32';
+		this.watcherExcludeRootPath = this.watcherExcludeWindows
+			? this.rootUri.path.toLowerCase()
+			: this.rootUri.path;
 		this.watcher = vscode.workspace.createFileSystemWatcher(
 			new vscode.RelativePattern(this.rootUri, pattern)
 		);
@@ -1359,15 +1489,18 @@ class GalleryWebview {
 			// rescan on top of it would scan and stat everything twice. Match the
 			// change type too, so a restored/re-created file still triggers one.
 			if (this.isExpectedWatcherChange(uri, changeType)) { return; }
+			// Any external event is evidence that reusing this entry's metadata
+			// would be unsafe (an atomic save reports create/delete, not change).
+			this.dirtyWatcherUris.add(GalleryWebview.watcherUriKey(uri));
 			if (changeType === "change") {
 				// Force the thumbnail reload even if the previous mtime was never recorded.
 				this.changedUris.add(uri.toString());
 			}
-			const counts = countFiles(this.getActiveImages());
+			const counts = this.getActiveCounts();
 			reporter.sendTelemetryEvent("gallery.createFileWatcher.change", {
 				"changeType": changeType,
 			}, {
-				"folderCount": this.getActiveFolderCount(),
+				"folderCount": counts.folders,
 				"imageCount": counts.imageCount,
 				"fileCount": counts.fileCount,
 			});
@@ -1552,7 +1685,7 @@ class GalleryWebview {
 			},
 		);
 		const errors = results.filter((message): message is string => typeof message === "string");
-		await this.refresh(webview);
+		await this.refresh(webview, true);
 		// If the post-operation rescan failed, the old listing (with the
 		// deleted rows) is re-posted and our watcher events were suppressed;
 		// schedule one retry instead of staying stale forever.
@@ -1732,8 +1865,12 @@ class GalleryWebview {
 			false,
 		);
 		// One directory read replaces one stat round-trip per item for large
-		// batches; small batches keep the cheaper per-item stat.
-		const existingNames = await this.getNameSnapshot(target.uri, movable.length, operationLimit);
+		// batches; small batches keep the cheaper per-item stat. The fast-path
+		// probe is independent of it, so both run in one wave.
+		const [existingNames, useFastPath] = await Promise.all([
+			this.getNameSnapshot(target.uri, movable.length, operationLimit),
+			this.canUseFastOperations(target.uri),
+		]);
 		const conflictChecks = await utils.mapConcurrent(
 			movable,
 			operationLimit,
@@ -1764,7 +1901,6 @@ class GalleryWebview {
 			return;
 		}
 
-		const useFastPath = await canUseFastFileOperations(target.uri);
 		const results = await utils.mapConcurrent(
 			movable,
 			operationLimit,
@@ -1794,7 +1930,7 @@ class GalleryWebview {
 			"fileCount": movable.filter(item => item.kind === "file").length,
 			"errorCount": errors.length,
 		});
-		await this.refresh(webview);
+		await this.refresh(webview, true);
 		// Retry once if the operation's rescan failed (our watcher events were
 		// suppressed, so nothing else would rescan).
 		if (this.containsAnyItem(itemIds)) { this.scheduleRefresh(); }
@@ -1931,11 +2067,11 @@ class GalleryWebview {
 			// Bound the preflight like the operations themselves: a large
 			// multi-selection must not issue one stat round-trip at a time.
 			// For large batches one directory read replaces the whole stat wave.
-			const existingNames = await this.getNameSnapshot(
-				target,
-				clipboard.items.length,
-				operationLimit,
-			);
+			// The fast-path probe is independent, so it shares this wave.
+			const [existingNames, useFastPath] = await Promise.all([
+				this.getNameSnapshot(target, clipboard.items.length, operationLimit),
+				this.canUseFastOperations(target),
+			]);
 			const checks = await utils.mapConcurrent(
 				clipboard.items,
 				operationLimit,
@@ -1981,7 +2117,6 @@ class GalleryWebview {
 				return;
 			}
 
-			const useFastPath = await canUseFastFileOperations(target);
 			const results = await utils.mapConcurrent(
 				usable,
 				operationLimit,
@@ -2023,14 +2158,16 @@ class GalleryWebview {
 			// order. Either way those source URIs were just moved, so the
 			// clipboard must be cleared.
 			const snapshotIds = new Set(clipboard.items.map(item => item.id));
+			const currentUris = new Map<string, string>();
+			for (const item of this.clipboard?.items ?? []) {
+				currentUris.set(item.id, item.uri.toString());
+			}
 			const clipboardStillMatches = this.clipboard !== undefined
 				&& this.clipboard.isCut === clipboard.isCut
 				&& this.clipboard.items.length === snapshotIds.size
 				&& this.clipboard.items.every(item =>
 					snapshotIds.has(item.id)
-					&& clipboard.items.some(other =>
-						other.id === item.id
-						&& other.uri.toString() === item.uri.toString()));
+					&& currentUris.get(item.id) === item.uri.toString());
 			if (isCut && clipboardStillMatches) {
 				// Keep only items that failed, so the user can retry the paste.
 				const failedItems = usable
@@ -2042,7 +2179,7 @@ class GalleryWebview {
 				this.postClipboardState(webview);
 			}
 
-			await this.refresh(webview);
+			await this.refresh(webview, true);
 			// Our own watcher events were suppressed. If the rescan failed and
 			// re-posted the old listing (cut items still visible), retry once,
 			// exactly like delete/move. Copies leave the source in place, so
@@ -2313,22 +2450,26 @@ class GalleryWebview {
 			// source as an existing conflict, so compare names instead.
 			const caseOnly = utils.fileNameKey(parentUri, newName)
 				=== utils.fileNameKey(parentUri, name);
+			let useFastPath = false;
 			if (!caseOnly) {
-				try {
-					await vscode.workspace.fs.stat(destination);
+				// The probe is independent of the destination check, so run both
+				// in one wave; a case-only rename never uses the probe.
+				const [exists, fast] = await Promise.all([
+					vscode.workspace.fs.stat(destination).then(() => true, () => false),
+					this.canUseFastOperations(parentUri),
+				]);
+				if (exists) {
 					// Never overwrite: ask again with the conflicting name kept.
 					suggestedName = newName;
 					await vscode.window.showErrorMessage(t('gallery.error.nameExists', newName));
 					continue;
-				} catch {
-					// destination is free
 				}
+				useFastPath = fast;
 			}
 
 			this.expectWatcherChange(item.uri, isFolder, "delete");
 			this.expectWatcherChange(destination, isFolder, "create", false);
 			try {
-				const useFastPath = await canUseFastFileOperations(parentUri);
 				const renamed = caseOnly
 					? await fastCaseRename(item.uri, destination)
 					: useFastPath && await fastRename(item.uri, destination);
@@ -2349,7 +2490,7 @@ class GalleryWebview {
 				"confirmed": "true",
 				"isFolder": isFolder.toString(),
 			});
-			await this.refresh(webview);
+			await this.refresh(webview, true);
 			// The id is a URI hash, so it changes with the name; select the new one.
 			if (!this.disposed) {
 				webview.postMessage({
@@ -2423,6 +2564,7 @@ class GalleryWebview {
 		this.contentsGeneration = generation;
 		this.pendingStatIds.clear();
 		this.statsRun = undefined;
+		this.statsProbe = undefined;
 		this.postView(webview);
 	}
 
@@ -2470,7 +2612,9 @@ class GalleryWebview {
 		this.clipboard = undefined;
 		this.pasteInProgress = false;
 		this.expectedWatcherUris.clear();
-		this.expectedWatcherFolders = [];
+		this.expectedWatcherFolders.clear();
+		this.dirtyWatcherUris.clear();
+		this.statsProbe = undefined;
 		this.clearScheduledRefresh();
 		this.scanCancellation?.cancel();
 		this.scanCancellation?.dispose();
