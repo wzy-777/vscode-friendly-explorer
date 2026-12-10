@@ -1,10 +1,18 @@
 # Change Log
 
-## [Unreleased]
+## [1.6.7] - 2026-12-10
 ### Added
 - Arrow keys move the selection through the gallery (Grid, List and Recursive views), scrolling the new item into view below the sticky toolbar. With nothing selected, an arrow selects the first/last item.
 - An image viewer opened from the gallery now follows the selection: clicking another image or moving with the arrow keys swaps the large image in the existing viewer tab instead of opening another tab. Focus stays in the gallery after an image opens, so arrow browsing works immediately.
 - The extension UI now follows VS Code's display language. A Chinese (`zh-cn`) translation is bundled for the gallery, context menus, dialogs, status messages, the image viewer title, and every settings description (`package.nls.json` / `package.nls.zh-cn.json`). Runtime strings use `src/i18n.ts`; the active message table is injected into the webviews so `script.js` can translate its menus, hover cards and empty states. Other display languages fall back to English.
+
+### Performance
+- Moving, pasting and renaming no longer re-stat every unchanged file. After a write operation the gallery reuses loaded size/modified/created metadata for files whose path survived the scan and skips anything the watcher reported; large folders no longer pay a full-tree restat after a single move when sorting by size or date.
+- The fast-path probe now runs in parallel with conflict preflight for moves and pastes, and renames reuse the probe instead of issuing it twice; case-only renames skip it entirely.
+- Full metadata passes use Node's `fs.stat` when the fast-path probe already confirmed it sees the same files as `workspace.fs`, falling back per entry. The created date now matches VS Code's `FileStat.ctime` (birth time), not the inode change time.
+- Recursive scans build each folder's URI/id once per directory instead of per file, cache URI hashes, skip group sorting when the order is already correct, and reuse computed watcher telemetry counts.
+- Cutting a large selection pastes without the previous O(n²) clipboard comparison.
+- Opening search or jumping to a path renders the virtual list once at the top instead of mounting the old window first.
 
 ## [1.6.6] - 2026-12-09
 ### Added
