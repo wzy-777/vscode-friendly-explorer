@@ -15,10 +15,45 @@ import {
 	fastStat,
 } from '../node_fs';
 import { prepareLinkedViewer, revealLinkedViewer, showLinkedImage } from '../viewer/viewer';
+import {
+	canGenerateThumbnail,
+	ThumbnailStore,
+	TThumbnailBucket,
+} from './thumbnails';
 
 export let disposable: vscode.Disposable;
 
+/** Shared by every gallery panel; lives for the extension session. */
+let thumbnailStore: ThumbnailStore | undefined;
+
+function readThumbnailConfig() {
+	const config = vscode.workspace.getConfiguration('fexp');
+	return {
+		enabled: config.get<boolean>('thumbnails.enabled', true),
+		maxCacheMB: config.get<number>('thumbnails.maxCacheMB', 200),
+		maxAgeDays: config.get<number>('thumbnails.maxAgeDays', 30),
+	};
+}
+
+function readImagePrefetchPx() {
+	const value = vscode.workspace.getConfiguration('fexp')
+		.get<number>('imagePrefetchPx', 100);
+	if (!Number.isFinite(value)) { return 100; }
+	return Math.max(0, Math.min(800, value));
+}
+
 export function activate(context: vscode.ExtensionContext) {
+	thumbnailStore = new ThumbnailStore(context);
+	const thumbnailConfig = readThumbnailConfig();
+	if (thumbnailConfig.enabled) {
+		// Fire-and-forget: never delay activation or a panel on disk cleanup.
+		setTimeout(() => {
+			void thumbnailStore?.cleanup(
+				thumbnailConfig.maxCacheMB * 1024 * 1024,
+				thumbnailConfig.maxAgeDays,
+			).catch(() => undefined);
+		}, 5000);
+	}
 	const command = vscode.commands.registerCommand('fexp.openGallery',
 		async (galleryFolder?: vscode.Uri) => {
 			const resolved = await resolveRootFolder(galleryFolder);
@@ -38,12 +73,20 @@ export function activate(context: vscode.ExtensionContext) {
 				vscode.window.showErrorMessage(t('gallery.error.failedToOpen', utils.getUriName(root), message));
 			}
 		});
-	disposable = command;
+	const clearThumbnails = vscode.commands.registerCommand(
+		'fexp.clearThumbnailCache',
+		async () => {
+			await thumbnailStore?.clear();
+			vscode.window.showInformationMessage(t('gallery.thumbnails.cleared'));
+		},
+	);
+	disposable = vscode.Disposable.from(command, clearThumbnails);
 	context.subscriptions.push(disposable);
 	reporter.sendTelemetryEvent('gallery.activate');
 }
 
 export function deactivate() {
+	thumbnailStore = undefined;
 	if (!disposable) { return; }
 	disposable.dispose();
 	reporter.sendTelemetryEvent('gallery.deactivate');
@@ -179,6 +222,16 @@ class GalleryWebview {
 	private htmlProvider: HTMLProvider | undefined;
 	/** Directories the webview may load resources from; grows when navigating outside them. */
 	private resourceRoots: vscode.Uri[] = [];
+	/**
+	 * Roots that must never be pruned by navigation (extension assets and the
+	 * thumbnail cache). Kept separate from resourceRoots because
+	 * ensureResourceRoot() drops roots covered by a new anchor.
+	 */
+	private fixedResourceRoots: vscode.Uri[] = [];
+	/** Whether generated thumbnails are available for this panel/session. */
+	private thumbnailsEnabled = false;
+	/** How far outside the viewport images start loading/requesting (CSS px). */
+	private imagePrefetchPx = 100;
 	/** Watcher events we caused ourselves (delete/move); they must not trigger a rescan. */
 	private expectedWatcherUris = new Map<string, {
 		expires: number,
@@ -236,12 +289,14 @@ class GalleryWebview {
 		const anchor = utils.getResourceAnchor(uri);
 		if (this.resourceRoots.some(root => utils.isEqualOrParentUri(anchor, root))) { return; }
 		// Drop roots the new anchor already covers so the list does not grow.
+		// fixedResourceRoots stay out of this array: the cache must survive
+		// cross-drive navigation even though it sits under the drive anchor.
 		this.resourceRoots = this.resourceRoots.filter(root => !utils.isEqualOrParentUri(root, anchor));
 		this.resourceRoots.push(anchor);
 		if (!this.panel) { return; }
 		this.panel.webview.options = {
 			...this.panel.webview.options,
-			localResourceRoots: [...this.resourceRoots],
+			localResourceRoots: [...this.fixedResourceRoots, ...this.resourceRoots],
 		};
 	}
 
@@ -360,6 +415,7 @@ class GalleryWebview {
 		if (!this.htmlProvider) {
 			this.htmlProvider = new HTMLProvider(this.context, webview);
 		}
+		this.htmlProvider.thumbnailsEnabled = this.thumbnailsEnabled;
 		return this.htmlProvider;
 	}
 
@@ -367,12 +423,19 @@ class GalleryWebview {
 		const startTime = Date.now();
 
 		vscode.commands.executeCommand('setContext', 'ext.viewType', 'fexp.gallery');
-		const localResourceRoots = [this.context.extensionUri];
-		GalleryWebview.addResourceRoot(localResourceRoots, this.rootUri);
+		this.thumbnailsEnabled = readThumbnailConfig().enabled && !!thumbnailStore;
+		this.imagePrefetchPx = readImagePrefetchPx();
+		this.fixedResourceRoots = [this.context.extensionUri];
+		if (thumbnailStore) { this.fixedResourceRoots.push(thumbnailStore.rootUri); }
+		// Navigable anchors live in their own array so ensureResourceRoot() can
+		// prune them without dropping the thumbnail cache.
+		const navigableRoots: vscode.Uri[] = [];
+		GalleryWebview.addResourceRoot(navigableRoots, this.rootUri);
 		for (const workspaceFolder of vscode.workspace.workspaceFolders ?? []) {
-			GalleryWebview.addResourceRoot(localResourceRoots, workspaceFolder.uri);
+			GalleryWebview.addResourceRoot(navigableRoots, workspaceFolder.uri);
 		}
-		this.resourceRoots = localResourceRoots;
+		this.resourceRoots = navigableRoots;
+		const localResourceRoots = [...this.fixedResourceRoots, ...navigableRoots];
 		this.panel = vscode.window.createWebviewPanel(
 			'fexp.gallery',
 			this.title(),
@@ -390,6 +453,31 @@ class GalleryWebview {
 			this.disposables,
 		);
 		this.panel.onDidDispose(() => this.dispose(), undefined, this.disposables);
+		vscode.workspace.onDidChangeConfiguration(event => {
+			let changed = false;
+			if (event.affectsConfiguration('fexp.thumbnails.enabled')) {
+				this.thumbnailsEnabled = readThumbnailConfig().enabled && !!thumbnailStore;
+				if (this.htmlProvider) {
+					this.htmlProvider.thumbnailsEnabled = this.thumbnailsEnabled;
+				}
+				changed = true;
+			}
+			if (event.affectsConfiguration('fexp.imagePrefetchPx')) {
+				this.imagePrefetchPx = readImagePrefetchPx();
+				changed = true;
+			}
+			if (event.affectsConfiguration('fexp.thumbnails.maxCacheMB')
+				|| event.affectsConfiguration('fexp.thumbnails.maxAgeDays')) {
+				const config = readThumbnailConfig();
+				void thumbnailStore?.cleanup(
+					config.maxCacheMB * 1024 * 1024,
+					config.maxAgeDays,
+				).catch(() => undefined);
+			}
+			// Re-scan so the webview clears its HTML cache and re-renders with
+			// the new thumbnail/original markup and prefetch distance.
+			if (changed && this.panel) { void this.refresh(this.panel.webview); }
+		}, undefined, this.disposables);
 		this.createFileWatcher();
 
 		// Do not block the panel on a full scan: show the loading state and
@@ -557,6 +645,19 @@ class GalleryWebview {
 					return;
 				}
 				void this.postFolderCounts(webview, id, uri);
+				break;
+			}
+
+			case "POST.gallery.requestThumbnails": {
+				await this.contentsReady;
+				if (this.disposed || !this.thumbnailsEnabled || !thumbnailStore) { return; }
+				const bucket: TThumbnailBucket = message.bucket === "list" ? "list" : "grid";
+				const ids = Array.isArray(message.ids)
+					? message.ids
+						.filter((id: unknown): id is string => typeof id === "string")
+						.slice(0, 1000)
+					: [];
+				void this.serveThumbnails(webview, bucket, ids);
 				break;
 			}
 
@@ -809,6 +910,10 @@ class GalleryWebview {
 				},
 				query: this.searchQuery,
 				pathRequestId,
+				thumbnails: {
+					enabled: this.thumbnailsEnabled,
+				},
+				imagePrefetchPx: this.imagePrefetchPx,
 				folders: this.visibleFolderIds,
 				images: this.visibleImageIds,
 				groups: this.visibleGroups,
@@ -1304,6 +1409,65 @@ class GalleryWebview {
 		}
 	}
 
+	/**
+	 * Generate or fetch thumbnails for the ids the webview currently mounts.
+	 * Each result is posted as soon as it is ready (the store bounds actual
+	 * decoding concurrency), so the first card does not wait for the window.
+	 */
+	private async serveThumbnails(
+		webview: vscode.Webview,
+		bucket: TThumbnailBucket,
+		ids: string[],
+	) {
+		if (!thumbnailStore) { return; }
+		const generation = this.contentGeneration;
+		const post = (images: Record<string, { src?: string, fallback?: boolean }>) => {
+			if (this.disposed || generation !== this.contentGeneration) { return; }
+			webview.postMessage({
+				command: "POST.gallery.responseThumbnails",
+				generation,
+				bucket,
+				images,
+				done: false,
+			});
+		};
+		await Promise.all(ids.map(async id => {
+			const item = this.itemById.get(id);
+			if (!item || !("isImage" in item) || !item.isImage) { return; }
+			if (!canGenerateThumbnail(item)) {
+				post({ [id]: { fallback: true } });
+				return;
+			}
+			const file = await thumbnailStore!.getOrCreate(item.uri, item.size, bucket);
+			if (this.disposed || generation !== this.contentGeneration) { return; }
+			if (!file) {
+				post({ [id]: { fallback: true } });
+				return;
+			}
+			// Cache-bust on the thumbnail file itself, not the source: mtime may
+			// still be 0 here, and a regenerated file gets a fresh stamp even
+			// when the source keeps the same URI.
+			let stamp = 0;
+			try {
+				stamp = (await vscode.workspace.fs.stat(file)).mtime;
+			} catch {
+				// The file disappeared between generation and serving; the
+				// webview will fall back to the original on a load error.
+			}
+			const url = webview.asWebviewUri(file).toString();
+			const separator = url.includes("?") ? "&" : "?";
+			post({ [id]: { src: `${url}${separator}t=${stamp}` } });
+		}));
+		if (this.disposed || generation !== this.contentGeneration) { return; }
+		webview.postMessage({
+			command: "POST.gallery.responseThumbnails",
+			generation,
+			bucket,
+			images: {},
+			done: true,
+		});
+	}
+
 	private clearFolderCounts() {
 		this.folderCounts.clear();
 		this.pendingFolderCounts.clear();
@@ -1597,6 +1761,9 @@ class GalleryWebview {
 			// A change under an excluded folder (e.g. .git/index during a commit)
 			// cannot alter the recursive listing; skip the full rescan.
 			if (this.isExcludedWatcherPath(uri)) { return; }
+			// A changed source must never serve its old cached thumbnail, even
+			// when the event belongs to one of our own operations.
+			void thumbnailStore?.invalidate(uri);
 			// Our own delete/move already triggers an explicit refresh; a watcher
 			// rescan on top of it would scan and stat everything twice. Match the
 			// change type too, so a restored/re-created file still triggers one.

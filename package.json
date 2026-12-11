@@ -19,7 +19,7 @@
 		"theme": "dark"
 	},
 	"engines": {
-		"vscode": "^1.65.0"
+		"vscode": "^1.90.0"
 	},
 	"categories": [
 		"Visualization",
@@ -105,6 +105,32 @@
 					"maximum": 32,
 					"markdownDescription": "%config.fexp.fileOperationConcurrency.description%"
 				},
+				"fexp.thumbnails.enabled": {
+					"type": "boolean",
+					"default": true,
+					"markdownDescription": "%config.fexp.thumbnails.enabled.description%"
+				},
+				"fexp.thumbnails.maxCacheMB": {
+					"type": "number",
+					"default": 200,
+					"minimum": 20,
+					"maximum": 2000,
+					"markdownDescription": "%config.fexp.thumbnails.maxCacheMB.description%"
+				},
+				"fexp.thumbnails.maxAgeDays": {
+					"type": "number",
+					"default": 30,
+					"minimum": 1,
+					"maximum": 365,
+					"markdownDescription": "%config.fexp.thumbnails.maxAgeDays.description%"
+				},
+				"fexp.imagePrefetchPx": {
+					"type": "number",
+					"default": 100,
+					"minimum": 0,
+					"maximum": 800,
+					"markdownDescription": "%config.fexp.imagePrefetchPx.description%"
+				},
 				"telemetry.fexp.isTelemetryEnabled": {
 					"type": "boolean",
 					"default": true,
@@ -128,6 +154,11 @@
 			{
 				"command": "fexp.openGallery",
 				"title": "%command.openGallery.title%",
+				"category": "%command.openGallery.category%"
+			},
+			{
+				"command": "fexp.clearThumbnailCache",
+				"title": "%command.clearThumbnailCache.title%",
 				"category": "%command.openGallery.category%"
 			}
 		],
@@ -163,27 +194,28 @@
 		"test": "node ./out/test/runTest.js"
 	},
 	"devDependencies": {
-		"@types/glob": "^7.2.0",
 		"@types/chai": "^4.3.3",
+		"@types/glob": "^7.2.0",
 		"@types/mocha": "^9.1.0",
 		"@types/node": "14.x",
-		"@types/vscode": "^1.65.0",
+		"@types/vscode": "~1.90.0",
 		"@typescript-eslint/eslint-plugin": "^5.16.0",
 		"@typescript-eslint/parser": "^5.16.0",
 		"@vscode/test-electron": "^2.1.3",
 		"@vscode/test-web": "^0.0.24",
+		"@vscode/vsce": "^4.1.1",
+		"chai": "^4.3.3",
 		"eslint": "^8.11.0",
 		"glob": "^7.2.0",
-		"chai": "^4.3.3",
 		"mocha": "^9.2.2",
 		"ts-loader": "^9.2.8",
 		"typescript": "^4.5.5",
-		"vsce": "^2.11.0",
 		"webpack": "^5.76.0",
 		"webpack-cli": "^4.9.2"
 	},
 	"dependencies": {
 		"@vscode/extension-telemetry": "^0.6.2",
-		"panzoom": "^9.4.2"
+		"panzoom": "^9.4.2",
+		"sharp": "^0.35.6"
 	}
 }

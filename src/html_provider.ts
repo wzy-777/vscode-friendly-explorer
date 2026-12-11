@@ -1,6 +1,7 @@
 import * as vscode from 'vscode';
 import * as utils from './utils';
 import { t, htmlLang, intlLocale, getWebviewMessages, MessageKey } from './i18n';
+import { canGenerateThumbnail } from './gallery/thumbnails';
 import { TImage, TImageGroup, TSortValue, TSubfolder, TViewMode } from 'custom_typings';
 
 const LIST_COLUMNS: Array<{ value: TSortValue, labelKey: MessageKey }> = [
@@ -98,6 +99,8 @@ export default class HTMLProvider {
 	icons: Record<string, vscode.Uri>;
 	jsFileUri: vscode.Uri;
 	cssFileUri: vscode.Uri;
+	/** Set by the gallery when generated thumbnails are available this session. */
+	thumbnailsEnabled = false;
 
 	constructor(private readonly context: vscode.ExtensionContext, private webview: vscode.Webview) {
 		this.webview = webview;
@@ -372,6 +375,15 @@ export default class HTMLProvider {
 		const src = file.isImage ? utils.escapeHtml(this.imageUrl(file)) : "";
 		const placeholder = utils.escapeHtml(this.placeholderUri.toString());
 		const fileIcon = file.isImage ? "" : utils.escapeHtml(this.fileIconUri(file));
+		// When thumbnails are available, eligible images start with no data-src:
+		// the original must not start downloading until a thumbnail (or the
+		// explicit fallback) arrives. data-original keeps the original URL.
+		const useThumbnail = file.isImage
+			&& this.thumbnailsEnabled
+			&& canGenerateThumbnail(file);
+		const sourceAttributes = useThumbnail
+			? `data-original="${src}" data-thumb="1"`
+			: `data-src="${src}"`;
 		const metadata = utils.escapeHtml(JSON.stringify({
 			ext: file.ext,
 			size: file.size,
@@ -389,7 +401,7 @@ export default class HTMLProvider {
 				`gallery-item ${file.isImage ? "image-item" : "file-item"} list-row`,
 			);
 			const thumbnail = file.isImage
-				? `<img class="list-thumb unloaded" src="${placeholder}" data-src="${src}" decoding="async" alt="" draggable="false" />`
+				? `<img class="list-thumb unloaded" src="${placeholder}" ${sourceAttributes} decoding="async" alt="" draggable="false" />`
 				: `<img class="list-file-icon" src="${fileIcon}" alt="" draggable="false" />`;
 			return `
 			<div ${attributes}>
@@ -413,7 +425,7 @@ export default class HTMLProvider {
 			? `<img
 					class="image unloaded"
 					src="${placeholder}"
-					data-src="${src}"
+					${sourceAttributes}
 					decoding="async"
 					alt="${name}"
 					draggable="false"

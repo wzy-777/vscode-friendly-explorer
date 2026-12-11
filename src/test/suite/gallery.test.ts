@@ -5,6 +5,11 @@ import { assert } from 'chai';
 
 import CustomSorter from '../../gallery/sorter';
 import {
+	canGenerateThumbnail,
+	thumbnailBucket,
+	thumbnailId,
+} from '../../gallery/thumbnails';
+import {
 	getAbsolutePath,
 	getParentFolderPath,
 	getRelativePath,
@@ -275,5 +280,36 @@ suite('wzy-777.friendly-explorer: Gallery Test Suite', () => {
 
 		assert.isTrue(isEqualOrParentUri(child, root));
 		assert.isFalse(isEqualOrParentUri(vscode.Uri.parse('memfs:/data/other/a.png'), root));
+	});
+});
+
+suite('Thumbnails', () => {
+	test('canGenerateThumbnail(): supported formats only', () => {
+		for (const ext of ['JPG', 'JPEG', 'PNG', 'WEBP', 'AVIF', 'jfif']) {
+			assert.isTrue(canGenerateThumbnail({ isImage: true, ext }), ext);
+		}
+		// SVG is served as-is (rasterization is opt-out), animation must keep
+		// playing, and the shipped libvips build cannot decode BMP/ICO.
+		for (const ext of ['SVG', 'GIF', 'BMP', 'ICO', 'TIFF']) {
+			assert.isFalse(canGenerateThumbnail({ isImage: true, ext }), ext);
+		}
+		assert.isFalse(canGenerateThumbnail({ isImage: false, ext: 'PNG' }));
+	});
+
+	test('thumbnailBucket(): only list has its own bucket', () => {
+		assert.strictEqual(thumbnailBucket('list'), 'list');
+		assert.strictEqual(thumbnailBucket('grid'), 'grid');
+		assert.strictEqual(thumbnailBucket('recursive'), 'grid');
+	});
+
+	test('thumbnailId(): stable per URI and case-folded on Windows', () => {
+		const upper = vscode.Uri.file('C:\\Photos\\A.png');
+		const lower = vscode.Uri.file('c:\\photos\\a.png');
+		assert.strictEqual(thumbnailId(upper), thumbnailId(upper));
+		if (process.platform === 'win32') {
+			assert.strictEqual(thumbnailId(upper), thumbnailId(lower));
+		}
+		const other = vscode.Uri.file('C:\\Photos\\B.png');
+		assert.notStrictEqual(thumbnailId(upper), thumbnailId(other));
 	});
 });

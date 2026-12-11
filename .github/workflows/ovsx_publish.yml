@@ -1,25 +1,37 @@
-name: Publish to Open VSX
+name: Publish to Open VSX (manual republish)
 
-# Manual workflow. Before running it:
-# 1. Claim the `wzy-777` namespace at https://open-vsx.org (sign in with GitHub).
-# 2. Create an access token at https://open-vsx.org/user-settings/tokens.
-# 3. Add it as the `OVSX_PAT` repository secret (Settings > Secrets and variables > Actions).
+# Manual fallback: re-upload the platform VSIX files from an existing GitHub
+# Release to Open VSX. The normal release workflow (vsce_publish.yml) already
+# publishes every target; use this only to repair a missed/partial upload.
+# Requires the OVSX_PAT repository secret.
 on:
   workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release tag to re-publish (e.g. v1.7.0)'
+        required: true
+
+permissions:
+  contents: read
 
 jobs:
   publish:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
-        with:
-          node-version: 20
-          cache: npm
-      - run: npm ci
-      - name: Package
-        run: npx vsce package --out friendly-explorer.vsix
+      - name: Download VSIX files from the release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          mkdir -p artifacts
+          gh release download "$VERSION" --pattern "*.vsix" --dir artifacts
+
       - name: Publish to Open VSX
-        run: npx --yes ovsx publish friendly-explorer.vsix -p "$OVSX_PAT"
         env:
           OVSX_PAT: ${{ secrets.OVSX_PAT }}
+        run: |
+          set -e
+          for f in artifacts/*.vsix; do
+            echo "Publishing $f"
+            npx --yes ovsx publish "$f" -p "$OVSX_PAT"
+          done

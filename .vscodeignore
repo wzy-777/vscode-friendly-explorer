@@ -8,6 +8,16 @@ scripts/**
 out/**
 src/test/**
 node_modules/**
+# sharp is externalized by webpack and loaded lazily for thumbnails; ship it
+# with its platform binary and direct runtime dependencies.
+!node_modules/sharp
+!node_modules/sharp/**
+!node_modules/@img
+!node_modules/@img/**
+!node_modules/semver
+!node_modules/semver/**
+!node_modules/detect-libc
+!node_modules/detect-libc/**
 src/**/*.ts
 .gitignore
 .yarnrc

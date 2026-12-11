@@ -3,6 +3,7 @@
 	"description": "A Windows Explorer-style file manager for VS Code with image thumbnails, file-type icons, grid/list/recursive views, and move/delete/New Folder — built for remote and SSH development.",
 	"configuration.title": "Friendly File Explorer",
 	"command.openGallery.title": "Open Friendly Explorer",
+	"command.clearThumbnailCache.title": "Clear Thumbnail Cache",
 	"command.openGallery.category": "Friendly File Explorer",
 	"customEditor.viewer.displayName": "Viewer (Friendly File Explorer)",
 	"config.sorting.byPathOptions.localeMatcher.description": "The locale matching algorithm to use. Possible values are \"`lookup`\" and \"`best fit`\".",
@@ -12,5 +13,9 @@
 	"config.sorting.byPathOptions.caseFirst.description": "Whether upper case or lower case should sort first. Possible values are \"`upper`\", \"`lower`\" or \"`false`\" (use the locale's default).",
 	"config.sorting.byPathOptions.collation.description": "Variant collations for certain locales. Possible values include:\n- \"`compat`\" - Arabic\n- \"`dict`\" - Sinhala\n- \"`emoji`\" - root\n- \"`eor`\" - root\n- \"`phonebk`\" - German\n- \"`phonetic`\" - Lingala\n- \"`pinyin`\" - Chinese\n- \"`reformed`\" - Swedish\n- \"`stroke`\" - Chinese\n- \"`trad`\"\n- \"`zhuyin`\" - Chinese",
 	"config.fexp.fileOperationConcurrency.description": "Maximum number of parallel file operations for delete, move and paste. Values above 8 are capped for the OS Trash and non-local file systems. Raise it for many small files on high-latency file systems; lower it for slow disks.",
+	"config.fexp.thumbnails.enabled.description": "Generate small cached thumbnails instead of loading full-resolution images in the gallery. Speeds up first paint and scrolling, especially in remote/SSH workspaces. Unsupported formats (BMP, ICO, SVG, animated GIF) keep using the original file.",
+	"config.fexp.thumbnails.maxCacheMB.description": "Disk budget for cached thumbnails. Older entries are evicted when the cache exceeds this size. Stored under the extension's global storage.",
+	"config.fexp.thumbnails.maxAgeDays.description": "Remove cached thumbnails that have not been used for this many days.",
+	"config.fexp.imagePrefetchPx.description": "How far outside the viewport (in CSS pixels) the gallery starts requesting images. 0 loads only visible cards; larger values prefetch earlier at the cost of more bandwidth.",
 	"config.telemetry.fexp.isTelemetryEnabled.description": "Enable / disable telemetry of this extension. If any of the global telemetry settings, including `telemetryLevel`, `isTelemetryEnabled`, `onDidChangeTelemetryEnabled`, rejects telemetry, this setting will be treated as `false`, i.e. this extension will not send any telemetry."
 }

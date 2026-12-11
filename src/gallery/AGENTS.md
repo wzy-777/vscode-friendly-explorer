@@ -4,6 +4,7 @@
 
 ## 文件
 - `gallery.ts`：`GalleryWebview`（每个面板一个实例），注册命令、扫描当前文件夹、处理消息、导航、删除/移动、文件监听。
+- `thumbnails.ts`：`ThumbnailStore`（sharp 懒加载、磁盘缓存、原子写入、GC）与可生成格式/桶的纯函数。
 - `sorter.ts`：`CustomSorter`。
 - `script.js` / `style.css`：webview 前端（运行时加载，不经 webpack）。
 - `watcher.ts`：**当前为空文件**。
@@ -14,6 +15,7 @@
 - **grid / list**：当前文件夹的直接内容（`utils.readFolder()`，不递归）。子文件夹 + 所有文件；文件夹在前，按名称升序。
 - **recursive**：当前根目录下全部文件，用 `utils.readRecursiveGroups()`（`workspace.findFiles('**/*')`，显式传入 `utils.getScanExcludePatterns()` 合并后的 `files.exclude` + `search.exclude`；`findFiles` 默认不遵循 `search.exclude`/`.gitignore`）按文件夹分组，组按路径升序，可展开/折叠；组内文件按当前排序规则。空文件夹不会出现在分组里。分组 URI 的父目录路径由 `utils.getParentFolderPath()` 规范化（盘符根保持 `/c:/`，否则 `Uri.fsPath` 会退化成盘符相对的 `c:`）；`moveItems` 判断条目是否已在目标组内时复用同一函数，两边必须同步。
 - 每个文件条目带 `isImage`（由 `package.json` 的图片扩展名决定）：图片渲染缩略图，其他文件按扩展名映射到 `assets/file*.svg` 图标（`html_provider.ts` 的 `fileIconKey()`）。非图片条目只 stat、不生成缩略图 URL。
+- **缩略图**：`fexp.thumbnails.enabled`（默认 true）时，`canGenerateThumbnail()` 支持的格式（jpg/jpeg/png/webp/avif 等）在 HTML 里先输出占位图 + `data-original` + `data-thumb="1"`，**不带 `data-src`**，因此原图不会提前下载。前端在 `renderView()` 后按挂载窗口发送 `requestThumbnails`，扩展端用 `ThumbnailStore` 懒生成 448px（grid/recursive）或 64px（list）WebP，缓存到 `globalStorageUri/thumbnails/v1/<id前两位>/<id>/<bucket>.webp`（原子写入），再按张推送 `responseThumbnails`。缓存键由规范化后的 URI + 解码器版本 + bucket 决定；watcher 的 create/change/delete 会 `invalidate()` 删除对应目录。SVG、动图 GIF、BMP、ICO 以及 sharp 不可用/超限（64MB、100MP）的文件回退原图。缓存清理由 `maxCacheMB`（默认 200）与 `maxAgeDays`（默认 30）在激活后后台执行。
 - 文件夹条目（grid/list 的 `TSubfolder` 与 recursive 的 `TImageGroup`）也只 stat `mtime`/`ctime`；grid 文件夹卡片与 recursive 文件夹栏用同一套 `.tooltip` + `data-meta` 机制显示悬停属性（名称、Type、Location、Contains、Modified、Created）。recursive 的文件夹栏在 `postItems` 请求时按 group id 加入可见 stat。**Contains** 行的直接子项计数是懒加载的：首次悬停文件夹卡片/栏时前端发 `requestFolderCounts`，扩展端才 `readDirectory`（`file:` 快路径用 `node_fs.fastCountEntries()` 的流式 `opendir`），结果按 generation 缓存在 `folderCounts`；滚动、stat 批次和普通刷新都不读取目录内容。
 - 文件按 `valueName`（name / ext / size / ctime / mtime）+ `ascending` 排序，并列时按名称升序。
 - `utils.readFolder()` 读取 `TFolder`（`uri` / `path` / `name` / `images[]` / `subfolders[]`，其中 `images[]` 现在包含所有文件条目）；`utils.readRecursiveGroups()` 读取 `TImageGroup[]`；类型定义在 `custom_typings`。
@@ -31,6 +33,7 @@
 - `requestView`：请求当前视图模型（`responseView`）。
 - `requestItems`：`{ generation, revision, ids: string[] }`；请求当前窗口缺失条目的 HTML。扩展端返回 `responseItems`，并顺带 stat 这些条目。`revision` 不匹配（期间发生了排序/搜索/刷新）时丢弃。
 - `requestFolderCounts`：`{ id: string }`；文件夹悬停卡首次显示时请求它的直接子项数量。扩展端从 `itemById`（非图片）或 `groupById` 解析 URI，按 generation 缓存并回 `responseFolderCounts`；同一 id 的并发请求合并为一次。前端只在该卡片是文件夹且尚无 `folderCount` 时发送。
+- `requestThumbnails`：`{ bucket: "grid" | "list", ids: string[] }`；请求当前挂载窗口内图片的缩略图。前端只发送本视图尚未请求过的 id（`gThumbRequested` 去重），每批最多 1000。扩展端从 `itemById` 解析 URI，按 `canGenerateThumbnail()` 过滤，交给共享的 `ThumbnailStore`（全局并发 2、同 key 合并）。
 - `setSearch`：`{ query: string }`；按名称子串过滤完整模型并下发新的 `responseView`。
 - `requestSort`：`{ valueName, ascending }`；扩展端排序后下发新的 `responseView`（仍是 ID 模型，不重建全量 HTML）。按 size/mtime/ctime 排序会额外启动一次全量 stat。
 - `setViewMode`：`{ viewMode: "grid" | "list" | "recursive" }`；grid <-> list 只重渲染缓存数据；跨 recursive 边界才重建 watcher 并重扫。
@@ -52,13 +55,14 @@
 - **`file:` 快路径**：移动/剪切的 rename 与普通文件的 copy 在 `canUseFastFileOperations()` 探针确认 `workspace.fs` 与 Node fs 看到同一资源时（本地窗口或远端扩展宿主），改走 `fs.promises.rename()` / `fs.promises.copyFile(COPYFILE_EXCL)`，绕过每项文件服务的 RPC。目标已存在、跨盘（EXDEV）、权限错误、文件夹/符号链接/特殊文件、虚拟 FS 或探针失败时回退 `workspace.fs`。快路径不触发 `workspace.onDidCreateFiles` 等 FileService 事件，本扩展依赖 watcher + 显式 refresh。
 
 扩展端 → 前端：
-- `responseView`：`content` 为 JSON 字符串，包含 `generation`（用于丢弃过期消息）、`revision`（每次视图变化自增，用于丢弃过期的分页响应）、`root { name, path, displayPath, canGoUp }`、`missing`（当前根目录已不存在）、`viewMode`、`sort`、`query`、可选的 `pathRequestId`（仅由 `navigateToPath` 触发的响应携带），以及：
+- `responseView`：`content` 为 JSON 字符串，包含 `generation`（用于丢弃过期消息）、`revision`（每次视图变化自增，用于丢弃过期的分页响应）、`root { name, path, displayPath, canGoUp }`、`missing`（当前根目录已不存在）、`viewMode`、`sort`、`query`、`thumbnails: { enabled }`（缩略图是否可用）、`imagePrefetchPx`（当前预取边距，前端据此重建 IntersectionObserver）、可选的 `pathRequestId`（仅由 `navigateToPath` 触发的响应携带），以及：
   - grid/list：`folders: id[]`、`images: id[]`（排序 + 搜索过滤后的完整 ID 顺序）。
   - recursive：`groups: [{ id, label, imageIds: id[] }]`（`folders` / `images` 为空数组）。
   - `counts: { folders, files, totalFolders, totalFiles }`（前两个是过滤后的数量，后两个是未过滤总数）。
 - `responseItems`：`{ command, generation, revision, requested: id[], items: { id: { html } }, groupBars: { id: { html } } }`。只包含 `requestItems` 要的那一页；`requested` 中未返回的 ID 表示条目已消失，前端不再重复请求。
 - `responseMetadata`：`{ command, generation, images: { id: { size, mtime, ctime, changed } }, folders: { id: { mtime, ctime } }, done }`。`changed` 在“mtime 与上次已知值不同”或“watcher 收到该 URI 的 change 事件”时为 true，前端据此给 `data-src` 追加 cache-buster 并重新加载；其余字段原地更新 `data-meta` 与列表列。`folders` 同时覆盖 grid/list 的子文件夹和 recursive 的分组文件夹（id 为分组 id）。默认只覆盖当前可见窗口，`done` 只表示这一批可见 stat 结束。
 - `responseFolderCounts`：`{ generation, id, folders, files, error? }`；`requestFolderCounts` 的结果（直接子文件夹数 / 其他条目数）。前端把计数合并进 `gItemMeta` 与元素的 `data-meta`，正在悬停的属性卡会就地刷新；`error: true`（无权限、目录消失、id 不在当前视图）时省略该行且本次 generation 内不重试。
+- `responseThumbnails`：`{ generation, bucket, images: { id: { src? , fallback? } }, done }`；按张流式返回。`src` 是 `asWebviewUri()` 生成的缓存文件 URL（`t=` 为缩略图文件自身 mtime，用于失效）；`fallback: true` 表示该格式/文件无法生成，前端改用 `data-original` 的原图。前端把 URL 缓存在 `gThumbUrls`（按 bucket 区分），元素挂载时由 `applyCachedThumbnail()` 复用；缩略图加载失败会先回退原图，再失败才回退占位图，且缩略图的 `onload` 不写 `naturalSize`（避免 tooltip 的 Dimensions 显示缩略图尺寸）。
 - `clipboardState`：`{ count, isCut, ids }`；`ids` 只在 cut 时非空，前端据此给条目/分组栏加 `.cut` 置灰样式。`requestView` 响应后也会补发一次。前端在 `cutItems` / `copyItems` 时也会乐观调用 `applyClipboardState`，让置灰与 Ctrl/Cmd+V 立即可用；扩展端解析失败时会补发一次真实状态来回滚。
 - `pasteDone`：粘贴消息处理结束（成功、冲突、取消、提前返回）时由扩展端在 `finally` 中发送；前端据此清除键盘粘贴的 `gPastePending`。`gPastePending` 本身参与 `renderLoading()`（显示 spinner）与菜单 Paste 的 disabled 判断，因此等待/执行导航后的粘贴期间进度可见、重复粘贴与菜单粘贴被正确禁用，即使导航 `responseView` 已提前清掉 `gOperationBusy`。
 - `selectItem`：`{ itemId }`；重命名完成、`refresh()` 已下发新 `responseView` 后发送。前端只在新 ID 属于当前 `folders` / `images`（recursive 为 `imageIds`）时把它设为唯一选中项，否则静默忽略。
@@ -75,7 +79,7 @@
 - 排序/刷新/搜索以“sticky 工具栏下方第一条可见条目 + 行内偏移”为滚动锚点恢复位置；recursive 视图记录组内条目和行内偏移，不会跳回分组标题。视口在内容末尾之外时（resize/折叠后的瞬时状态）窗口会被夹到最后一行，避免挂载整棵树。
 - recursive：`.folder-group` / `.folder-bar` 按 ID 复用；bar 只原地更新 `label`、计数、折叠状态与箭头；折叠状态保存在 `gCollapsedGroups`，排序/刷新/切回视图后保留，换目录时清空；折叠组不挂载组内条目。
 - `responseMetadata` 原地更新元数据/列表列/缩略图 cache-buster，不重建元素；未挂载条目的元数据先缓存，重新挂载时应用。
-- 原图加载有双重门控：`IntersectionObserver` 只在视口外 `100px` 内命中时把图片放进队列（DOM 仍有 3 行 overscan，但不再提前 400px 请求原图），全局最多 `IMAGE_LOAD_CONCURRENCY = 6` 张原图同时加载/解码；元素卸载时会 `unobserve`、移出等待队列并中止在途请求，避免 IntersectionObserver 累积分离节点，也避免快速滚过的大图继续占用带宽。
+- 原图加载有双重门控：`IntersectionObserver` 只在视口外 `fexp.imagePrefetchPx`（默认 100px）内命中时把图片放进队列（DOM 仍有 3 行 overscan，但不再提前 400px 请求原图），全局最多 `IMAGE_LOAD_CONCURRENCY = 6` 张原图同时加载/解码；元素卸载时会 `unobserve`、移出等待队列并中止在途请求，避免 IntersectionObserver 累积分离节点，也避免快速滚过的大图继续占用带宽。缩略图请求也按同一个预取边距过滤（`requestVisibleThumbnails()` 用 `getBoundingClientRect()`），设置变更时前端重建 observer。
 - 缩略图真实图片加载失败时回退到 `data-placeholder`（初始占位图），保留 `data-src` 以便后续 `changed` 元数据重试；tooltip 的 `Dimensions` 只读取真实图片 `onload` 时缓存的 `data-natural-size`，未加载/失败时不显示，避免把占位图的 150×150（或失败时的 0×0）当成原图尺寸；悬停期间图片加载完成或失败会就地刷新提示。
 - 选择集按 ID 保留，刷新/搜索后自动剔除已不可见的条目；选择更新采用新旧集合差量。Shift+Click 的区间和 Ctrl+A 使用完整 ID 模型（`getItemOrder()`），不依赖 DOM。
 - 框选的命中区域以按下时的**文档坐标**为锚点（滚动只延伸/收缩扫过区域，不会把整个矩形平移走），只在已挂载条目上测量；滚动（滚轮滚动或拖到边缘自动滚动）会先失效测量缓存并重渲染窗口，再按新的挂载窗口重算命中；未挂载但此前已扫过的条目由 `confirmed` 保留。mousemove 仍只做纯算术判断。

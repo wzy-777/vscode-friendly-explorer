@@ -59,6 +59,12 @@ let gItemMeta = new Map();
 let gFolderCounts = new Map();
 /** Folder ids whose hover count request is already in flight or answered. */
 let gFolderCountRequests = new Set();
+/** `${bucket}:${imageId}` -> generated thumbnail URL, valid for this view. */
+let gThumbUrls = new Map();
+/** Image ids already requested from the extension in this view. */
+let gThumbRequested = new Set();
+/** Image ids whose thumbnail could not be generated; use the original. */
+let gThumbFailed = new Set();
 let gGroupBarHtml = new Map();
 let gPendingItemIds = new Set();
 let gPendingGroupIds = new Set();
@@ -301,8 +307,9 @@ function startImageLoad(image) {
 	image.onload = () => {
 		delete image.dataset.loading;
 		// Only the real image's dimensions are meaningful here; the
-		// 150x150 placeholder must not leak into the metadata tooltip.
-		if (image.dataset.real === "1") {
+		// 150x150 placeholder must not leak into the metadata tooltip, and a
+		// generated thumbnail must not report its own size as the original's.
+		if (image.dataset.real === "1" && image.dataset.thumb !== "1") {
 			image.dataset.naturalSize = `${image.naturalWidth} x ${image.naturalHeight}`;
 			delete image.dataset.failed;
 		}
@@ -314,6 +321,15 @@ function startImageLoad(image) {
 	image.onerror = () => {
 		delete image.dataset.loading;
 		delete image.dataset.naturalSize;
+		// A broken thumbnail falls back to the original, not to the tiny
+		// placeholder; the slot stays held until that load settles.
+		if (image.dataset.thumb === "1" && image.dataset.original) {
+			delete image.dataset.thumb;
+			image.dataset.src = image.dataset.original;
+			image.dataset.real = "1";
+			image.src = image.dataset.original;
+			return;
+		}
 		// Fall back to the placeholder once. data-src is kept so a
 		// later changed:true batch can retry the real image.
 		if (!image.dataset.failed && image.dataset.real === "1"
@@ -358,26 +374,47 @@ function cancelImageLoad(image) {
 	releaseImageLoadSlot(image);
 }
 
-const imageObserver = new IntersectionObserver(
-	entries => {
-		for (const entry of entries) {
-			if (!entry.isIntersecting) { continue; }
-			const image = entry.target;
-			imageObserver.unobserve(image);
-			if (!image.dataset.src
-				|| image.dataset.loadQueued === "1"
-				|| image.dataset.loadSlot === "1") { continue; }
-			image.dataset.loadQueued = "1";
-			gImageLoadQueue.push(image);
-		}
-		pumpImageLoads();
-	},
-	// Prefetch only a little beyond the viewport. The 3-row DOM overscan still
-	// keeps cards mounted and ready, but originals no longer start loading
-	// several rows offscreen (the old 400px margin roughly doubled the bytes
-	// of a first paint on remote workspaces).
-	{ rootMargin: "100px 0px", threshold: 0 },
-);
+/**
+ * How far outside the viewport an image may sit before it is fetched. This is
+ * sent by the extension (fexp.imagePrefetchPx) and also gates thumbnail
+ * requests, so both knobs follow one user setting.
+ */
+let gImagePrefetchPx = 100;
+
+function createImageObserver(prefetchPx) {
+	return new IntersectionObserver(
+		entries => {
+			for (const entry of entries) {
+				if (!entry.isIntersecting) { continue; }
+				const image = entry.target;
+				imageObserver.unobserve(image);
+				if (!image.dataset.src
+					|| image.dataset.loadQueued === "1"
+					|| image.dataset.loadSlot === "1") { continue; }
+				image.dataset.loadQueued = "1";
+				gImageLoadQueue.push(image);
+			}
+			pumpImageLoads();
+		},
+		// The 3-row DOM overscan still keeps cards mounted and ready, but
+		// originals no longer start loading several rows offscreen.
+		{ rootMargin: `${prefetchPx}px 0px`, threshold: 0 },
+	);
+}
+
+let imageObserver = createImageObserver(gImagePrefetchPx);
+
+/** Apply fexp.imagePrefetchPx; rebuild the observer only when it changes. */
+function applyImagePrefetch(prefetchPx) {
+	if (!Number.isFinite(prefetchPx)) { return; }
+	const clamped = Math.max(0, Math.min(800, prefetchPx));
+	if (clamped === gImagePrefetchPx) { return; }
+	gImagePrefetchPx = clamped;
+	imageObserver.disconnect();
+	imageObserver = createImageObserver(gImagePrefetchPx);
+	const content = document.querySelector(".gallery-content");
+	if (content) { EventListener.observeImages(content); }
+}
 
 function init() {
 	initMessageListeners();
@@ -408,6 +445,9 @@ function initMessageListeners() {
 				break;
 			case "POST.gallery.responseFolderCounts":
 				DOMManager.applyFolderCounts(message);
+				break;
+			case "POST.gallery.responseThumbnails":
+				DOMManager.applyThumbnails(message);
 				break;
 			case "POST.gallery.responseError":
 				DOMManager.handleError(message);
@@ -558,6 +598,7 @@ class DOMManager {
 		} else {
 			DOMManager.renderFlat(contentElement);
 		}
+		DOMManager.requestVisibleThumbnails();
 		if (gMarquee) { gMarquee.rects = null; }
 	}
 
@@ -594,6 +635,7 @@ class DOMManager {
 		}
 
 		DOMManager.resetRenderState();
+		applyImagePrefetch(content.imagePrefetchPx);
 		DOMManager.syncSearchInput(content, rootChanged);
 		DOMManager.pruneSelection();
 		DOMManager.updateToolbar();
@@ -645,6 +687,9 @@ class DOMManager {
 		gItemMeta.clear();
 		gFolderCounts.clear();
 		gFolderCountRequests.clear();
+		gThumbUrls.clear();
+		gThumbRequested.clear();
+		gThumbFailed.clear();
 		gGroupBarHtml.clear();
 		gPendingItemIds.clear();
 		gPendingGroupIds.clear();
@@ -817,7 +862,106 @@ class DOMManager {
 		element.classList.toggle("cut", gCutIds.has(id));
 		const meta = gItemMeta.get(id);
 		if (meta) { DOMManager.applyMetaToElement(element, meta); }
+		DOMManager.applyCachedThumbnail(id, element);
 		EventListener.observeImages(element);
+	}
+
+	static thumbnailBucket() {
+		return gViewMode === "list" ? "list" : "grid";
+	}
+
+	/**
+	 * Reuse a thumbnail that already arrived for this id (the element may have
+	 * been unmounted and recreated while it was in flight).
+	 */
+	static applyCachedThumbnail(id, element) {
+		const image = element.querySelector('img[data-thumb="1"]');
+		if (!image) { return; }
+		const url = gThumbUrls.get(`${DOMManager.thumbnailBucket()}:${id}`);
+		if (url) {
+			image.dataset.src = url;
+			return;
+		}
+		if (gThumbFailed.has(id)) {
+			if (image.dataset.original) {
+				image.dataset.src = image.dataset.original;
+			}
+			delete image.dataset.thumb;
+		}
+	}
+
+	/**
+	 * Ask the extension for thumbnails of the images currently mounted. Called
+	 * from renderView(); only ids not requested in this view are sent, so
+	 * scrolling sends a small delta instead of the whole window every frame.
+	 */
+	static requestVisibleThumbnails() {
+		if (!gView || !gView.thumbnails || !gView.thumbnails.enabled) { return; }
+		const bucket = DOMManager.thumbnailBucket();
+		const margin = gImagePrefetchPx;
+		const top = -margin;
+		const bottom = window.innerHeight + margin;
+		const ids = [];
+		for (const image of document.querySelectorAll('img[data-thumb="1"]')) {
+			// Mounted DOM overscan may include several offscreen rows; only ask
+			// for thumbnails inside the same prefetch band as original images.
+			const rect = image.getBoundingClientRect();
+			if (rect.bottom < top || rect.top > bottom) { continue; }
+			const item = image.closest("[data-id]");
+			const id = item && item.dataset.id;
+			if (!id || gThumbRequested.has(id) || gThumbFailed.has(id)) { continue; }
+			const cached = gThumbUrls.get(`${bucket}:${id}`);
+			if (cached) {
+				gThumbRequested.add(id);
+				image.dataset.src = cached;
+				EventListener.observeImages(image);
+				continue;
+			}
+			gThumbRequested.add(id);
+			ids.push(id);
+		}
+		if (ids.length > 0) {
+			vscode.postMessage({
+				command: "POST.gallery.requestThumbnails",
+				bucket,
+				ids,
+			});
+		}
+	}
+
+	/** Merge generated thumbnail URLs (or fallback decisions) into the view. */
+	static applyThumbnails(message) {
+		if (!gView || message.generation !== gView.generation) { return; }
+		const bucket = message.bucket === "list" ? "list" : "grid";
+		const images = message.images || {};
+		for (const id of Object.keys(images)) {
+			const entry = images[id] || {};
+			if (entry.src) {
+				gThumbUrls.set(`${bucket}:${id}`, entry.src);
+				if (bucket !== DOMManager.thumbnailBucket()) { continue; }
+				const element = gRenderedItems.get(id);
+				const image = element && element.querySelector('img[data-thumb="1"]');
+				if (!image) { continue; }
+				image.dataset.src = entry.src;
+				EventListener.observeImages(element);
+				continue;
+			}
+			if (entry.fallback) {
+				gThumbFailed.add(id);
+				gThumbRequested.add(id);
+				if (bucket !== DOMManager.thumbnailBucket()) { continue; }
+				const element = gRenderedItems.get(id);
+				const image = element && element.querySelector('img[data-thumb="1"]');
+				if (!image) { continue; }
+				// Thumbnail generation is unavailable for this file; the
+				// original becomes the image source.
+				if (image.dataset.original) {
+					image.dataset.src = image.dataset.original;
+				}
+				delete image.dataset.thumb;
+				EventListener.observeImages(element);
+			}
+		}
 	}
 
 	static applyMetaToElement(element, meta) {
@@ -981,8 +1125,10 @@ class DOMManager {
 			return;
 		}
 		// The element may not have been observed yet; point it at the real
-		// cache-busting timestamp before the image request starts.
-		if (image.classList.contains("unloaded") && image.dataset.src) {
+		// cache-busting timestamp before the image request starts. Thumbnail
+		// URLs carry the cache file's own stamp and must keep it.
+		if (image.dataset.thumb !== "1"
+			&& image.classList.contains("unloaded") && image.dataset.src) {
 			image.dataset.src = DOMManager.withMtime(image.dataset.src, meta.mtime);
 		}
 	}

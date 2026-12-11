@@ -3,8 +3,11 @@ name: Publish
 # 一次发布，三处同步：
 #   1. VS Code Marketplace
 #   2. Open VSX (VSCodium / Gitpod / Theia)
-#   3. GitHub Release（附带 .vsix）
+#   3. GitHub Release（附带所有平台的 .vsix）
 # 触发：push 到 production 分支，或在 Actions 页面手动运行。
+#
+# sharp 是原生模块，每个平台需要自己的二进制。因此先在各平台 runner 上
+# 分别构建 target-specific VSIX，再统一发布；不要用本机单平台打包。
 on:
   push:
     branches:
@@ -15,8 +18,26 @@ permissions:
   contents: write
 
 jobs:
-  publish:
-    runs-on: ubuntu-latest
+  build:
+    name: Build ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: win32-x64
+          - os: ubuntu-latest
+            target: linux-x64
+          # GitHub-hosted arm64 Linux runner. If it is unavailable in the
+          # repository's plan, build linux-arm64 on ubuntu-latest with
+          # `npm install --os=linux --cpu=arm64` instead.
+          - os: ubuntu-24.04-arm
+            target: linux-arm64
+          - os: macos-15-intel
+            target: darwin-x64
+          - os: macos-15
+            target: darwin-arm64
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -30,24 +51,74 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      - name: Package VSIX
+        run: npx vsce package --target ${{ matrix.target }} --out friendly-explorer-${{ matrix.target }}.vsix
+
+      - name: Upload VSIX
+        uses: actions/upload-artifact@v4
+        with:
+          name: vsix-${{ matrix.target }}
+          path: friendly-explorer-${{ matrix.target }}.vsix
+          if-no-files-found: error
+
+  publish:
+    name: Publish packages
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all VSIX artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: List packages
+        run: ls -lh artifacts
+
+      - name: Publish to VS Code Marketplace
+        env:
+          VSCE_PAT: ${{ secrets.VSCE_PAT }}
+        run: |
+          set -e
+          for f in artifacts/*.vsix; do
+            echo "Publishing $f to VS Code Marketplace"
+            npx --yes @vscode/vsce publish --packagePath "$f" --skip-duplicate -p "$VSCE_PAT"
+          done
+
+      - name: Publish to Open VSX
+        env:
+          OVSX_PAT: ${{ secrets.OVSX_PAT }}
+        run: |
+          set -e
+          for f in artifacts/*.vsix; do
+            echo "Publishing $f to Open VSX"
+            npx --yes ovsx publish "$f" -p "$OVSX_PAT"
+          done
+
+  release:
+    name: Tag and GitHub Release
+    needs: publish
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Install Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 20
+
+      - name: Download all VSIX artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
       - name: Read version
         id: version
         run: |
           VERSION=$(node -p "require('./package.json').version")
           echo "value=$VERSION" >> "$GITHUB_OUTPUT"
-
-      - name: Package VSIX
-        run: npx vsce package --out friendly-explorer.vsix
-
-      - name: Publish to VS Code Marketplace
-        run: npx vsce publish --packagePath friendly-explorer.vsix -p "$VSCE_PAT"
-        env:
-          VSCE_PAT: ${{ secrets.VSCE_PAT }}
-
-      - name: Publish to Open VSX
-        run: npx --yes ovsx publish friendly-explorer.vsix -p "$OVSX_PAT"
-        env:
-          OVSX_PAT: ${{ secrets.OVSX_PAT }}
 
       - name: Ensure version tag
         env:
@@ -67,10 +138,10 @@ jobs:
           VERSION: v${{ steps.version.outputs.value }}
         run: |
           if gh release view "$VERSION" >/dev/null 2>&1; then
-            echo "Release $VERSION already exists; uploading VSIX."
-            gh release upload "$VERSION" friendly-explorer.vsix --clobber
+            echo "Release $VERSION already exists; uploading VSIX files."
+            gh release upload "$VERSION" artifacts/*.vsix --clobber
           else
-            gh release create "$VERSION" friendly-explorer.vsix \
+            gh release create "$VERSION" artifacts/*.vsix \
               --title "$VERSION" \
               --notes-file release-notes.md
           fi
