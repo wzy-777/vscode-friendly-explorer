@@ -81,6 +81,35 @@ export async function fastStat(uri: vscode.Uri): Promise<vscode.FileStat | undef
 }
 
 /**
+ * Count the direct children of a folder through Node fs. A streamed directory
+ * handle avoids materializing the whole name list for very large folders.
+ * Only safe after `canUseFastFileOperations()` confirmed Node fs and
+ * `workspace.fs` see the same resource.
+ */
+export async function fastCountEntries(
+	uri: vscode.Uri,
+): Promise<{ folders: number, files: number } | undefined> {
+	if (!isNativeFileUri(uri)) { return undefined; }
+	const fs = getNodeFs();
+	if (!fs) { return undefined; }
+	try {
+		const handle = await fs.promises.opendir(uri.fsPath);
+		let folders = 0;
+		let files = 0;
+		try {
+			for await (const entry of handle) {
+				if (entry.isDirectory()) { folders++; } else { files++; }
+			}
+		} finally {
+			await handle.close().catch(() => undefined);
+		}
+		return { folders, files };
+	} catch {
+		return undefined;
+	}
+}
+
+/**
  * Rename without overwriting. Returns false when the caller must fall back to
  * `workspace.fs.rename` (destination exists, cross-device, permissions, or a
  * virtual/same-path-mismatch environment). The destination check narrows the

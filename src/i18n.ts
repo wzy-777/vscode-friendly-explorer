@@ -165,6 +165,7 @@ const en = {
 	'webview.meta.size': 'Size: {0}',
 	'webview.meta.modified': 'Modified: {0}',
 	'webview.meta.created': 'Created: {0}',
+	'webview.meta.contains': 'Contains {0}, {1}',
 } as const;
 
 export type MessageKey = keyof typeof en;
@@ -321,6 +322,7 @@ const zhCn: Record<MessageKey, string> = {
 	'webview.meta.size': '大小：{0}',
 	'webview.meta.modified': '修改时间：{0}',
 	'webview.meta.created': '创建时间：{0}',
+	'webview.meta.contains': '包含 {0}，{1}',
 };
 
 let active: Record<MessageKey, string> = en;

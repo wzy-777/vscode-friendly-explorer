@@ -6,7 +6,14 @@ import CustomSorter from './sorter';
 import HTMLProvider from '../html_provider';
 import { reporter } from '../telemetry';
 import { t } from '../i18n';
-import { canUseFastFileOperations, fastCaseRename, fastCopyFile, fastRename, fastStat } from '../node_fs';
+import {
+	canUseFastFileOperations,
+	fastCaseRename,
+	fastCopyFile,
+	fastCountEntries,
+	fastRename,
+	fastStat,
+} from '../node_fs';
 import { prepareLinkedViewer, revealLinkedViewer, showLinkedImage } from '../viewer/viewer';
 
 export let disposable: vscode.Disposable;
@@ -144,6 +151,13 @@ class GalleryWebview {
 	private viewCounts = { folders: 0, files: 0, totalFolders: 0, totalFiles: 0 };
 	/** Items whose metadata is already being fetched, tagged with their generation. */
 	private pendingStatIds = new Map<string, number>();
+	/**
+	 * Direct-child counts for folder hover cards, cached per generation. These
+	 * are read lazily on hover, never as part of scrolling or stat batches.
+	 */
+	private folderCounts = new Map<string, { generation: number, folders: number, files: number }>();
+	/** In-flight hover-count reads, keyed by `${generation}:${id}`. */
+	private pendingFolderCounts = new Set<string>();
 	/** Tracks the one full-stat pass allowed per generation (used only by size/date sorting). */
 	private statsRun: { generation: number, done: boolean } | undefined;
 	private statsChangedUris = new Set<string>();
@@ -399,6 +413,7 @@ class GalleryWebview {
 			this.rootMissing = false;
 			this.statsChangedUris = new Set();
 			this.pendingStatIds.clear();
+			this.clearFolderCounts();
 
 			// Size statistics are reported by gallery.statsLoaded once the
 			// background stat pass finishes; they are unknown here by design.
@@ -519,6 +534,29 @@ class GalleryWebview {
 				await this.contentsReady;
 				if (this.disposed) { return; }
 				this.postItems(webview, message);
+				break;
+			}
+
+			case "POST.gallery.requestFolderCounts": {
+				await this.contentsReady;
+				if (this.disposed) { return; }
+				const id = typeof message.id === "string" ? message.id : "";
+				// Grid/list subfolders live in itemById; recursive folder bars are
+				// only reachable through groupById.
+				const item = this.itemById.get(id);
+				const uri = item && !("isImage" in item)
+					? item.uri
+					: this.groupById.get(id)?.group.uri;
+				if (!uri) {
+					webview.postMessage({
+						command: "POST.gallery.responseFolderCounts",
+						generation: this.contentGeneration,
+						id,
+						error: true,
+					});
+					return;
+				}
+				void this.postFolderCounts(webview, id, uri);
 				break;
 			}
 
@@ -930,6 +968,7 @@ class GalleryWebview {
 		const wasMissing = this.rootMissing;
 		// Visible-stat requests from the previous listing must not block the new one.
 		this.pendingStatIds.clear();
+		this.clearFolderCounts();
 		const rootUri = this.rootUri;
 		const recursive = this.viewMode === "recursive";
 		const token = this.beginScan();
@@ -1198,6 +1237,78 @@ class GalleryWebview {
 		}).catch(error => this.showError(error));
 	}
 
+	/**
+	 * Count the direct children of a folder for its hover card. This is lazy
+	 * on purpose: only folders the pointer actually hovers pay for a directory
+	 * read, so scrolling and stat batches keep their previous cost.
+	 */
+	private async postFolderCounts(webview: vscode.Webview, id: string, uri: vscode.Uri) {
+		const generation = this.contentGeneration;
+		const cached = this.folderCounts.get(id);
+		if (cached && cached.generation === generation) {
+			webview.postMessage({
+				command: "POST.gallery.responseFolderCounts",
+				generation,
+				id,
+				folders: cached.folders,
+				files: cached.files,
+			});
+			return;
+		}
+		const pendingKey = `${generation}:${id}`;
+		if (this.pendingFolderCounts.has(pendingKey)) { return; }
+		this.pendingFolderCounts.add(pendingKey);
+		try {
+			const counts = await this.countFolderEntries(uri);
+			// The listing may have changed while the directory was being read;
+			// a stale count would describe a folder the webview no longer shows.
+			if (this.disposed || generation !== this.contentGeneration) { return; }
+			if (!counts) {
+				webview.postMessage({
+					command: "POST.gallery.responseFolderCounts",
+					generation,
+					id,
+					error: true,
+				});
+				return;
+			}
+			this.folderCounts.set(id, { generation, ...counts });
+			webview.postMessage({
+				command: "POST.gallery.responseFolderCounts",
+				generation,
+				id,
+				folders: counts.folders,
+				files: counts.files,
+			});
+		} finally {
+			this.pendingFolderCounts.delete(pendingKey);
+		}
+	}
+
+	private async countFolderEntries(uri: vscode.Uri) {
+		// Node's streamed directory handle avoids materializing a huge name list
+		// for folders with thousands of entries.
+		if (await this.canUseFastOperations(uri)) {
+			const counts = await fastCountEntries(uri);
+			if (counts) { return counts; }
+		}
+		try {
+			const entries = await vscode.workspace.fs.readDirectory(uri);
+			let folders = 0;
+			for (const [, type] of entries) {
+				if ((type & vscode.FileType.Directory) !== 0) { folders++; }
+			}
+			return { folders, files: entries.length - folders };
+		} catch {
+			return undefined;
+		}
+	}
+
+	private clearFolderCounts() {
+		this.folderCounts.clear();
+		this.pendingFolderCounts.clear();
+	}
+
 	/** Apply stat results to the item objects and build the metadata payload. */
 	private updateMetadata(
 		results: utils.TStatResult[],
@@ -1323,6 +1434,7 @@ class GalleryWebview {
 		this.searchQuery = "";
 		this.statsChangedUris = changedSnapshot;
 		this.pendingStatIds.clear();
+		this.clearFolderCounts();
 		this.panel.title = this.title();
 		if (this.postView(webview, pathRequestId)) {
 			// Pending change events may belong to the new subtree; pass them
@@ -2563,6 +2675,7 @@ class GalleryWebview {
 		this.recursiveGroups = [];
 		this.contentsGeneration = generation;
 		this.pendingStatIds.clear();
+		this.clearFolderCounts();
 		this.statsRun = undefined;
 		this.statsProbe = undefined;
 		this.postView(webview);
@@ -2607,6 +2720,7 @@ class GalleryWebview {
 		this.changedUris.clear();
 		this.knownMtimes.clear();
 		this.pendingStatIds.clear();
+		this.clearFolderCounts();
 		this.itemById.clear();
 		this.groupById.clear();
 		this.clipboard = undefined;

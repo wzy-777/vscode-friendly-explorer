@@ -55,6 +55,10 @@ let gGroupById = new Map();
 /** HTML caches are bounded and cleared whenever the view model changes. */
 let gItemHtml = new Map();
 let gItemMeta = new Map();
+/** Folder id -> { folderCount, fileCount }, fetched lazily when its card is hovered. */
+let gFolderCounts = new Map();
+/** Folder ids whose hover count request is already in flight or answered. */
+let gFolderCountRequests = new Set();
 let gGroupBarHtml = new Map();
 let gPendingItemIds = new Set();
 let gPendingGroupIds = new Set();
@@ -259,55 +263,120 @@ function refreshTooltip(image) {
 	updateTooltipText(card, image);
 }
 
+/**
+ * Original images are expensive (a 24 MP photo is several MB on disk and
+ * ~92 MiB once decoded), so only a few load at a time. The rest wait in
+ * visual order; a slow remote link therefore degrades gracefully instead of
+ * opening dozens of parallel transfers.
+ */
+const IMAGE_LOAD_CONCURRENCY = 6;
+/** Images waiting for a free load slot, in the order the observer saw them. */
+const gImageLoadQueue = [];
+let gImageLoadsActive = 0;
+
+function pumpImageLoads() {
+	while (gImageLoadsActive < IMAGE_LOAD_CONCURRENCY && gImageLoadQueue.length > 0) {
+		const image = gImageLoadQueue.shift();
+		delete image.dataset.loadQueued;
+		// Virtual scrolling can detach a card while it waits for a slot.
+		if (!image.isConnected || !image.dataset.src) { continue; }
+		startImageLoad(image);
+	}
+}
+
+function startImageLoad(image) {
+	const realSrc = image.dataset.src;
+	if (!realSrc) { return; }
+	gImageLoadsActive++;
+	image.dataset.loadSlot = "1";
+	// Keep the placeholder URL so a failed real image can fall back
+	// to it instead of showing the browser's broken-image icon.
+	if (!image.dataset.placeholder) {
+		image.dataset.placeholder = image.getAttribute("src") || "";
+	}
+	// Remember that a request has started: reloadImage must restart
+	// it if a changed:true metadata batch arrives mid-load.
+	image.dataset.loading = "1";
+	image.dataset.real = "1";
+	image.onload = () => {
+		delete image.dataset.loading;
+		// Only the real image's dimensions are meaningful here; the
+		// 150x150 placeholder must not leak into the metadata tooltip.
+		if (image.dataset.real === "1") {
+			image.dataset.naturalSize = `${image.naturalWidth} x ${image.naturalHeight}`;
+			delete image.dataset.failed;
+		}
+		image.classList.remove("unloaded");
+		image.classList.add("loaded");
+		refreshTooltip(image);
+		releaseImageLoadSlot(image);
+	};
+	image.onerror = () => {
+		delete image.dataset.loading;
+		delete image.dataset.naturalSize;
+		// Fall back to the placeholder once. data-src is kept so a
+		// later changed:true batch can retry the real image.
+		if (!image.dataset.failed && image.dataset.real === "1"
+			&& image.dataset.placeholder) {
+			image.dataset.failed = "1";
+			delete image.dataset.real;
+			image.src = image.dataset.placeholder;
+		}
+		image.classList.remove("unloaded");
+		image.classList.add("loaded");
+		refreshTooltip(image);
+		releaseImageLoadSlot(image);
+	};
+	image.src = realSrc;
+}
+
+function releaseImageLoadSlot(image) {
+	// reloadImage can restart an already loaded image without taking a slot;
+	// only the load that actually holds one may release it.
+	if (image.dataset.loadSlot !== "1") { return; }
+	delete image.dataset.loadSlot;
+	gImageLoadsActive = Math.max(0, gImageLoadsActive - 1);
+	pumpImageLoads();
+}
+
+/** Drop a queued or in-flight request for an element that is being unmounted. */
+function cancelImageLoad(image) {
+	if (image.dataset.loadQueued === "1") {
+		const index = gImageLoadQueue.indexOf(image);
+		if (index !== -1) { gImageLoadQueue.splice(index, 1); }
+		delete image.dataset.loadQueued;
+		return;
+	}
+	if (image.dataset.loadSlot !== "1") { return; }
+	image.onload = null;
+	image.onerror = null;
+	delete image.dataset.loading;
+	delete image.dataset.real;
+	if (image.dataset.placeholder) {
+		image.src = image.dataset.placeholder;
+	}
+	releaseImageLoadSlot(image);
+}
+
 const imageObserver = new IntersectionObserver(
-	(entries, observer) => {
-		entries.forEach(entry => {
-			if (!entry.isIntersecting) { return; }
+	entries => {
+		for (const entry of entries) {
+			if (!entry.isIntersecting) { continue; }
 			const image = entry.target;
-			observer.unobserve(image);
-			const realSrc = image.dataset.src;
-			if (realSrc) {
-				// Keep the placeholder URL so a failed real image can fall back
-				// to it instead of showing the browser's broken-image icon.
-				if (!image.dataset.placeholder) {
-					image.dataset.placeholder = image.getAttribute("src") || "";
-				}
-				// Remember that a request has started: reloadImage must restart
-				// it if a changed:true metadata batch arrives mid-load.
-				image.dataset.loading = "1";
-				image.dataset.real = "1";
-				image.src = realSrc;
-			}
-			image.onload = () => {
-				delete image.dataset.loading;
-				// Only the real image's dimensions are meaningful here; the
-				// 150x150 placeholder must not leak into the metadata tooltip.
-				if (image.dataset.real === "1") {
-					image.dataset.naturalSize = `${image.naturalWidth} x ${image.naturalHeight}`;
-					delete image.dataset.failed;
-				}
-				image.classList.remove("unloaded");
-				image.classList.add("loaded");
-				refreshTooltip(image);
-			};
-			image.onerror = () => {
-				delete image.dataset.loading;
-				delete image.dataset.naturalSize;
-				// Fall back to the placeholder once. data-src is kept so a
-				// later changed:true batch can retry the real image.
-				if (!image.dataset.failed && image.dataset.real === "1"
-					&& image.dataset.placeholder) {
-					image.dataset.failed = "1";
-					delete image.dataset.real;
-					image.src = image.dataset.placeholder;
-				}
-				image.classList.remove("unloaded");
-				image.classList.add("loaded");
-				refreshTooltip(image);
-			};
-		});
+			imageObserver.unobserve(image);
+			if (!image.dataset.src
+				|| image.dataset.loadQueued === "1"
+				|| image.dataset.loadSlot === "1") { continue; }
+			image.dataset.loadQueued = "1";
+			gImageLoadQueue.push(image);
+		}
+		pumpImageLoads();
 	},
-	{ rootMargin: "400px 0px", threshold: 0 },
+	// Prefetch only a little beyond the viewport. The 3-row DOM overscan still
+	// keeps cards mounted and ready, but originals no longer start loading
+	// several rows offscreen (the old 400px margin roughly doubled the bytes
+	// of a first paint on remote workspaces).
+	{ rootMargin: "100px 0px", threshold: 0 },
 );
 
 function init() {
@@ -336,6 +405,9 @@ function initMessageListeners() {
 				break;
 			case "POST.gallery.responseMetadata":
 				DOMManager.applyMetadata(message);
+				break;
+			case "POST.gallery.responseFolderCounts":
+				DOMManager.applyFolderCounts(message);
 				break;
 			case "POST.gallery.responseError":
 				DOMManager.handleError(message);
@@ -571,6 +643,8 @@ class DOMManager {
 		if (contentElement) { contentElement.replaceChildren(); }
 		gItemHtml.clear();
 		gItemMeta.clear();
+		gFolderCounts.clear();
+		gFolderCountRequests.clear();
 		gGroupBarHtml.clear();
 		gPendingItemIds.clear();
 		gPendingGroupIds.clear();
@@ -755,8 +829,13 @@ class DOMManager {
 			if (Number.isFinite(meta.size)) {
 				DOMManager.setText(element, ".col-size", formatGallerySize(meta.size));
 			}
-			DOMManager.setText(element, ".col-mtime", formatGalleryDate(meta.mtime));
-			DOMManager.setText(element, ".col-ctime", formatGalleryDate(meta.ctime));
+			// Count-only updates (hover counts) must not blank the date columns.
+			if (Number.isFinite(meta.mtime)) {
+				DOMManager.setText(element, ".col-mtime", formatGalleryDate(meta.mtime));
+			}
+			if (Number.isFinite(meta.ctime)) {
+				DOMManager.setText(element, ".col-ctime", formatGalleryDate(meta.ctime));
+			}
 		}
 		// A change only needs one cache-busted load. Without this, scrolling an
 		// item out and back would reload its thumbnail every time.
@@ -809,7 +888,9 @@ class DOMManager {
 		}
 		const folders = message.folders || {};
 		for (const id of Object.keys(folders)) {
-			const meta = folders[id];
+			// Hover counts may have arrived before this stat batch; keep them.
+			const counts = gFolderCounts.get(id);
+			const meta = counts ? Object.assign({}, folders[id], counts) : folders[id];
 			gItemMeta.set(id, meta);
 			// List rows fill their date columns; grid cards and recursive folder
 			// bars merge the timestamps into their hover metadata.
@@ -826,6 +907,40 @@ class DOMManager {
 		trimCache(gItemMeta, ITEM_META_CACHE_LIMIT,
 			id => gRenderedItems.has(id) || gRenderedGroups.has(id));
 		if (message.done) { DOMManager.setLoading(false); }
+	}
+
+	/**
+	 * Merge the lazily read direct-child counts of a folder into its hover
+	 * card. The card may already be visible, so re-render it in place.
+	 */
+	static applyFolderCounts(message) {
+		if (!gView || message.generation !== gView.generation) { return; }
+		const id = message.id;
+		if (typeof id !== "string") { return; }
+		if (message.error) {
+			// The id stays in gFolderCountRequests: an unreadable folder is not
+			// retried on every hover, it just omits the count row.
+			return;
+		}
+		const counts = {
+			folderCount: Number.isFinite(message.folders) ? message.folders : 0,
+			fileCount: Number.isFinite(message.files) ? message.files : 0,
+		};
+		gFolderCounts.set(id, counts);
+		const meta = gItemMeta.get(id);
+		if (meta) {
+			Object.assign(meta, counts);
+		} else {
+			gItemMeta.set(id, { ...counts });
+		}
+		const element = gRenderedItems.get(id);
+		if (element && element.dataset.virtualPlaceholder !== "1") {
+			DOMManager.applyMetaToElement(element, counts);
+		}
+		const rendered = gRenderedGroups.get(id);
+		if (rendered && rendered.bar && rendered.bar.dataset.virtualPlaceholder !== "1") {
+			DOMManager.applyMetaToElement(rendered.bar, counts);
+		}
 	}
 
 	/** Cut items are dimmed; the clipboard itself lives in the extension. */
@@ -850,9 +965,13 @@ class DOMManager {
 		} catch {
 			data = {};
 		}
-		data.size = meta.size;
-		data.mtime = meta.mtime;
-		data.ctime = meta.ctime;
+		// Guard every field: hover-count updates carry counts only, and a failed
+		// stat must not erase metadata that is already shown.
+		if (Number.isFinite(meta.size)) { data.size = meta.size; }
+		if (Number.isFinite(meta.mtime)) { data.mtime = meta.mtime; }
+		if (Number.isFinite(meta.ctime)) { data.ctime = meta.ctime; }
+		if (Number.isFinite(meta.folderCount)) { data.folderCount = meta.folderCount; }
+		if (Number.isFinite(meta.fileCount)) { data.fileCount = meta.fileCount; }
 		element.dataset.meta = JSON.stringify(data);
 	}
 
@@ -1772,6 +1891,8 @@ class EventListener {
 			: root.querySelectorAll("img[data-src]");
 		for (const image of images) {
 			imageObserver.unobserve(image);
+			// Unmounted cards must not keep queued slots or in-flight originals.
+			cancelImageLoad(image);
 		}
 	}
 
@@ -2377,6 +2498,7 @@ class EventListener {
 		if (event.relatedTarget && tooltip.contains(event.relatedTarget)) { return; }
 		const image = tooltip.querySelector("img.image");
 		const text = tooltip.querySelector(".tooltip-text");
+		EventListener.requestFolderCounts(tooltip);
 		if (!text || !tooltip.dataset.meta) { return; }
 		text.textContent = EventListener.formatMetadata(
 			tooltip.dataset.meta,
@@ -2384,6 +2506,21 @@ class EventListener {
 			tooltip.dataset.name || "",
 			tooltip.dataset.kind || "file",
 		);
+	}
+
+	/**
+	 * Ask the extension how many direct children a folder has the first time
+	 * its card is hovered. The answer is merged into the hover card when it
+	 * arrives (DOMManager.applyFolderCounts), so scrolling costs nothing.
+	 */
+	static requestFolderCounts(tooltip) {
+		if (tooltip.dataset.kind !== "folder") { return; }
+		const id = tooltip.dataset.id;
+		if (!id || gFolderCountRequests.has(id)) { return; }
+		const meta = gItemMeta.get(id);
+		if (meta && Number.isFinite(meta.folderCount)) { return; }
+		gFolderCountRequests.add(id);
+		vscode.postMessage({ command: "POST.gallery.requestFolderCounts", id });
 	}
 
 	static onContentMouseOut(event) {
@@ -2410,6 +2547,24 @@ class EventListener {
 		const naturalSize = kind === "image" && image && image.dataset
 			? image.dataset.naturalSize || ""
 			: "";
+		// Folder counts arrive asynchronously after the first hover; absent
+		// until the extension answers, so the row is simply omitted.
+		const containsText = isFolder
+			&& Number.isFinite(data.folderCount) && Number.isFinite(data.fileCount)
+			? tr(
+				"webview.meta.contains",
+				tr(
+					data.folderCount === 1
+						? "webview.status.folderOne" : "webview.status.folderOther",
+					data.folderCount,
+				),
+				tr(
+					data.fileCount === 1
+						? "webview.status.fileOne" : "webview.status.fileOther",
+					data.fileCount,
+				),
+			)
+			: "";
 
 		let sizeString;
 		if (!data.size || data.size <= 0) {
@@ -2430,6 +2585,9 @@ class EventListener {
 			if (isFolder && data.path) {
 				lines.push(tr("webview.meta.location", data.path));
 			}
+			if (containsText) {
+				lines.push(containsText);
+			}
 			return lines.join("\n");
 		}
 
@@ -2448,6 +2606,9 @@ class EventListener {
 			lines.push(typeLine);
 			if (data.path) {
 				lines.push(tr("webview.meta.location", data.path));
+			}
+			if (containsText) {
+				lines.push(containsText);
 			}
 			lines.push(
 				tr("webview.meta.modified", modified),

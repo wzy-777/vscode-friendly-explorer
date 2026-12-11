@@ -1,5 +1,12 @@
 # Change Log
 
+## [Unreleased]
+### Added
+- Folder hover cards in Grid view and folder bars in Recursive view now show how many subfolders and files the folder directly contains (`Contains 2 folders, 5 files`). The count is read lazily the first time the card is hovered, so scrolling and stat batches keep their previous cost.
+
+### Performance
+- Gallery images still load the original file, but at most six images now load at a time and prefetch starts only 100px outside the viewport instead of 400px. First paint and fast scrolling no longer burst dozens of full-size image requests, which is most noticeable on Remote-SSH/container workspaces. Cards scrolled out of view cancel queued or in-flight loads.
+
 ## [1.6.7] - 2026-12-10
 ### Added
 - Arrow keys move the selection through the gallery (Grid, List and Recursive views), scrolling the new item into view below the sticky toolbar. With nothing selected, an arrow selects the first/last item.
