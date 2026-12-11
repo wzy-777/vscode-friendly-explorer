@@ -1,6 +1,6 @@
 # Change Log
 
-## [Unreleased]
+## [1.6.8] - 2026-12-11
 ### Added
 - Folder hover cards in Grid view and folder bars in Recursive view now show how many subfolders and files the folder directly contains (`Contains 2 folders, 5 files`). The count is read lazily the first time the card is hovered, so scrolling and stat batches keep their previous cost.
 - The gallery now generates real thumbnails (448px WebP for Grid/Recursive, 64px for List) with `sharp` and caches them under the extension's global storage instead of decoding full-resolution originals. Thumbnails are created lazily for the visible window and served from disk on later visits. Remote/SSH workspaces benefit most: only the small thumbnail crosses the connection. SVG, animated GIF, BMP, ICO, oversized files and hosts where the decoder cannot load keep using the original image. New settings: `fexp.thumbnails.enabled`, `fexp.thumbnails.maxCacheMB` (default 200), `fexp.thumbnails.maxAgeDays` (default 30) and `fexp.imagePrefetchPx` (default 100); the **Clear Thumbnail Cache** command removes the cache immediately. Thumbnail generation requires VS Code 1.90+ (Node 20.9); older hosts keep loading originals.
