@@ -1,6 +1,6 @@
 # Change Log
 
-## [Unreleased]
+## [1.6.9] - 2026-12-16
 ### Added
 - Cut/Copy/Paste now works across Friendly File Explorer tabs: cut or copy in one tab and paste in another (including into a specific subfolder via the context menu). The clipboard is shared across all tabs in the window by default; disable the new `fexp.clipboard.shareAcrossTabs` setting (default `true`) to keep each tab's clipboard separate. Changing the setting resets clipboard contents, and closing the last tab clears the shared clipboard.
 - Recursive view toolbar: **Expand All** / **Collapse All** buttons now use clearly drawn list-with-chevron icons and visible text labels ("Expand all" / "Collapse all", 全部展开 / 全部折叠), so they no longer rely on an ambiguous icon alone.
