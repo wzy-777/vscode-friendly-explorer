@@ -105,6 +105,11 @@
 					"maximum": 32,
 					"markdownDescription": "%config.fexp.fileOperationConcurrency.description%"
 				},
+				"fexp.clipboard.shareAcrossTabs": {
+					"type": "boolean",
+					"default": true,
+					"markdownDescription": "%config.fexp.clipboard.shareAcrossTabs.description%"
+				},
 				"fexp.thumbnails.enabled": {
 					"type": "boolean",
 					"default": true,
@@ -130,6 +135,11 @@
 					"minimum": 0,
 					"maximum": 800,
 					"markdownDescription": "%config.fexp.imagePrefetchPx.description%"
+				},
+				"fexp.recursive.showEmptyFolders": {
+					"type": "boolean",
+					"default": false,
+					"markdownDescription": "%config.fexp.recursive.showEmptyFolders.description%"
 				},
 				"telemetry.fexp.isTelemetryEnabled": {
 					"type": "boolean",

@@ -188,11 +188,13 @@ export default class HTMLProvider {
 			<button class="toolbar-button codicon refresh-button" title="${label('html.toolbar.refresh')}">
 				<img src="${icon("refresh")}" alt="${label('html.toolbar.refreshAlt')}" />
 			</button>
-			<button class="toolbar-button codicon expand-all" title="${label('html.toolbar.expandAll')}" hidden>
-				<img src="${icon("expandAll")}" alt="${label('html.toolbar.expandAllAlt')}" />
+			<button class="toolbar-button codicon toolbar-labelled expand-all" title="${label('html.toolbar.expandAll')}" hidden>
+				<img src="${icon("expandAll")}" alt="" />
+				<span class="toolbar-button-label">${label('html.toolbar.expandAllLabel')}</span>
 			</button>
-			<button class="toolbar-button codicon collapse-all" title="${label('html.toolbar.collapseAll')}" hidden>
-				<img src="${icon("collapseAll")}" alt="${label('html.toolbar.collapseAllAlt')}" />
+			<button class="toolbar-button codicon toolbar-labelled collapse-all" title="${label('html.toolbar.collapseAll')}" hidden>
+				<img src="${icon("collapseAll")}" alt="" />
+				<span class="toolbar-button-label">${label('html.toolbar.collapseAllLabel')}</span>
 			</button>
 			<div
 				class="current-path"
@@ -346,7 +348,7 @@ export default class HTMLProvider {
 			data-name="${utils.escapeHtml(label)}"
 			data-path="${utils.escapeHtml(group.path)}"
 			data-meta='${metadata}'
-			data-state="expanded"
+			data-state="expanded"${count === 0 ? ' data-empty="1"' : ''}
 		>
 			<img
 				class="folder-arrow"

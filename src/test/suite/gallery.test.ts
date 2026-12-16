@@ -1,9 +1,17 @@
 import os from 'os';
 import path from 'path';
+import { promises as fs } from 'fs';
 import vscode from 'vscode';
 import { assert } from 'chai';
 
 import CustomSorter from '../../gallery/sorter';
+import {
+	clipboardMatches,
+	clipboardStateMessage,
+	GalleryClipboard,
+	TClipboardEntry,
+	TClipboardState,
+} from '../../gallery/clipboard';
 import {
 	canGenerateThumbnail,
 	thumbnailBucket,
@@ -14,6 +22,8 @@ import {
 	getParentFolderPath,
 	getRelativePath,
 	isEqualOrParentUri,
+	readPackageJSON,
+	readRecursiveGroups,
 	relativeFolderLabel,
 } from '../../utils';
 import { TImage, TImageGroup, TSubfolder } from 'custom_typings';
@@ -41,6 +51,18 @@ function folder(name: string): TSubfolder {
 		mtime: 1000,
 		ctime: 1000,
 		statsLoaded: true,
+	};
+}
+
+function clipboardEntry(
+	name: string,
+	kind: TClipboardEntry["kind"] = "file",
+): TClipboardEntry {
+	return {
+		id: `id-${name}`,
+		kind,
+		name,
+		uri: vscode.Uri.file(`/home/user/folder/${name}`),
 	};
 }
 
@@ -280,6 +302,188 @@ suite('wzy-777.friendly-explorer: Gallery Test Suite', () => {
 
 		assert.isTrue(isEqualOrParentUri(child, root));
 		assert.isFalse(isEqualOrParentUri(vscode.Uri.parse('memfs:/data/other/a.png'), root));
+	});
+
+	test('clipboardStateMessage(): cut ids are dimmed, copies are not', () => {
+		assert.deepEqual(clipboardStateMessage(undefined), {
+			command: "POST.gallery.clipboardState",
+			count: 0,
+			isCut: false,
+			ids: [],
+		});
+		const items = [clipboardEntry('a.png', 'image'), clipboardEntry('sub', 'folder')];
+		assert.deepEqual(clipboardStateMessage({ items, isCut: false }), {
+			command: "POST.gallery.clipboardState",
+			count: 2,
+			isCut: false,
+			ids: [],
+		});
+		assert.deepEqual(clipboardStateMessage({ items, isCut: true }), {
+			command: "POST.gallery.clipboardState",
+			count: 2,
+			isCut: true,
+			ids: ['id-a.png', 'id-sub'],
+		});
+	});
+
+	test('clipboardMatches(): same entries and mode survive reorder/new objects only', () => {
+		const a = clipboardEntry('a.txt');
+		const b = clipboardEntry('b.txt');
+		const snapshot: TClipboardState = { items: [a, b], isCut: true };
+		assert.isTrue(clipboardMatches({ items: [{ ...b }, { ...a }], isCut: true }, snapshot));
+		assert.isFalse(clipboardMatches({ items: [b, a], isCut: false }, snapshot));
+		assert.isFalse(clipboardMatches({ items: [a], isCut: true }, snapshot));
+		assert.isFalse(clipboardMatches(undefined, snapshot));
+		const moved = { ...a, uri: vscode.Uri.file('/home/user/elsewhere/a.txt') };
+		assert.isFalse(clipboardMatches({ items: [moved, b], isCut: true }, snapshot));
+	});
+
+	test('GalleryClipboard: shared mode broadcasts and drops with the last panel', () => {
+		type Panel = { name: string };
+		const a: Panel = { name: 'a' };
+		const b: Panel = { name: 'b' };
+		const seenA: Array<TClipboardState | undefined> = [];
+		const seenB: Array<TClipboardState | undefined> = [];
+		const clipboard = new GalleryClipboard<Panel>(true);
+		clipboard.attach(a, state => seenA.push(state));
+		clipboard.attach(b, state => seenB.push(state));
+
+		const copy: TClipboardState = { items: [clipboardEntry('a.txt')], isCut: false };
+		clipboard.set(a, copy);
+		assert.strictEqual(clipboard.get(a), copy);
+		assert.strictEqual(clipboard.get(b), copy);
+		assert.deepEqual(seenA, [copy]);
+		assert.deepEqual(seenB, [copy]);
+
+		clipboard.detach(a);
+		const cut: TClipboardState = { items: [clipboardEntry('b.txt')], isCut: true };
+		clipboard.set(b, cut);
+		assert.deepEqual(seenA, [copy], 'detached panels are not notified');
+		assert.deepEqual(seenB, [copy, cut]);
+		assert.strictEqual(clipboard.get(b), cut);
+
+		clipboard.detach(b);
+		assert.isUndefined(clipboard.get(b), 'the shared clipboard drops with the last panel');
+	});
+
+	test('GalleryClipboard: per-panel mode keeps clipboards separate', () => {
+		type Panel = { name: string };
+		const a: Panel = { name: 'a' };
+		const b: Panel = { name: 'b' };
+		const seenA: Array<TClipboardState | undefined> = [];
+		const seenB: Array<TClipboardState | undefined> = [];
+		const clipboard = new GalleryClipboard<Panel>(false);
+		clipboard.attach(a, state => seenA.push(state));
+		clipboard.attach(b, state => seenB.push(state));
+
+		const state: TClipboardState = { items: [clipboardEntry('a.txt')], isCut: true };
+		clipboard.set(a, state);
+		assert.strictEqual(clipboard.get(a), state);
+		assert.isUndefined(clipboard.get(b));
+		assert.deepEqual(seenA, [state]);
+		assert.deepEqual(seenB, []);
+	});
+
+	test('GalleryClipboard: changing the sharing setting clears both stores', () => {
+		type Panel = { name: string };
+		const a: Panel = { name: 'a' };
+		const b: Panel = { name: 'b' };
+		const seenA: Array<TClipboardState | undefined> = [];
+		const seenB: Array<TClipboardState | undefined> = [];
+		const clipboard = new GalleryClipboard<Panel>(false);
+		clipboard.attach(a, state => seenA.push(state));
+		clipboard.attach(b, state => seenB.push(state));
+
+		const local: TClipboardState = { items: [clipboardEntry('a.txt')], isCut: true };
+		clipboard.set(a, local);
+		clipboard.setShared(true);
+		assert.deepEqual(seenA, [local, undefined]);
+		assert.deepEqual(seenB, [undefined]);
+		assert.isUndefined(clipboard.get(a));
+		assert.isUndefined(clipboard.get(b));
+
+		const copy: TClipboardState = { items: [clipboardEntry('b.txt')], isCut: false };
+		clipboard.set(a, copy);
+		assert.strictEqual(clipboard.get(b), copy, 'shared clipboard is visible in every panel');
+
+		// Setting the same value back is a no-op and keeps the clipboard.
+		clipboard.setShared(true);
+		assert.strictEqual(clipboard.get(b), copy);
+
+		clipboard.setShared(false);
+		assert.isUndefined(clipboard.get(a));
+		assert.isUndefined(clipboard.get(b));
+		assert.deepEqual(seenA, [local, undefined, copy, undefined]);
+		assert.deepEqual(seenB, [undefined, copy, undefined]);
+	});
+
+	test('GalleryClipboard: a paste finishing after its panel closed updates only remaining panels', () => {
+		type Panel = { name: string };
+		const a: Panel = { name: 'a' };
+		const b: Panel = { name: 'b' };
+		const seen: Array<TClipboardState | undefined> = [];
+		const clipboard = new GalleryClipboard<Panel>(true);
+		clipboard.attach(b, state => seen.push(state));
+
+		// Panel A initiated the paste, then closed before it finished.
+		const remaining: TClipboardState = { items: [clipboardEntry('a.txt')], isCut: true };
+		clipboard.set(a, remaining);
+		assert.strictEqual(clipboard.get(b), remaining);
+		assert.deepEqual(seen, [remaining]);
+
+		// With no panels left, a late write cannot resurrect a stale clipboard.
+		clipboard.detach(b);
+		clipboard.set(a, remaining);
+		const c: Panel = { name: 'c' };
+		clipboard.attach(c, () => undefined);
+		assert.isUndefined(clipboard.get(c));
+	});
+
+	test('readRecursiveGroups(): empty folders are opt-in', async () => {
+		// The suite can run without activating the extension; the scan reads
+		// the supported image extension list from the extension manifest.
+		const manifest = JSON.parse(
+			await fs.readFile(path.resolve(__dirname, '../../../package.json'), 'utf8')
+		);
+		readPackageJSON({ extension: { packageJSON: manifest } } as unknown as vscode.ExtensionContext);
+		const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'fexp-rec-'));
+		try {
+			await fs.mkdir(path.join(dir, 'photos'), { recursive: true });
+			await fs.mkdir(path.join(dir, 'nested', 'deep'), { recursive: true });
+			await fs.mkdir(path.join(dir, 'empty'), { recursive: true });
+			await fs.mkdir(path.join(dir, 'only-folders', 'leaf'), { recursive: true });
+			await fs.writeFile(path.join(dir, 'root.txt'), 'root');
+			await fs.writeFile(path.join(dir, 'photos', 'p.jpg'), 'photo');
+			await fs.writeFile(path.join(dir, 'nested', 'deep', 'd.png'), 'deep');
+			const root = vscode.Uri.file(dir);
+
+			const defaultGroups = await readRecursiveGroups(root);
+			const defaultLabels = defaultGroups
+				.map(group => relativeFolderLabel(root.path, group.path))
+				.sort();
+			assert.deepEqual(defaultLabels, ['', 'nested/deep', 'photos']);
+			for (const group of defaultGroups) {
+				assert.isAtLeast(group.images.length, 1);
+			}
+
+			const withEmpty = (await readRecursiveGroups(root, undefined, {
+				includeEmptyFolders: true,
+			})).map(group => ({
+				label: relativeFolderLabel(root.path, group.path),
+				files: group.images.map(image => image.name).sort(),
+			}));
+			assert.deepEqual(withEmpty, [
+				{ label: '', files: ['root.txt'] },
+				{ label: 'empty', files: [] },
+				{ label: 'nested', files: [] },
+				{ label: 'nested/deep', files: ['d.png'] },
+				{ label: 'only-folders', files: [] },
+				{ label: 'only-folders/leaf', files: [] },
+				{ label: 'photos', files: ['p.jpg'] },
+			]);
+		} finally {
+			await fs.rm(dir, { recursive: true, force: true });
+		}
 	});
 });
 

@@ -1,5 +1,16 @@
 # Change Log
 
+## [Unreleased]
+### Added
+- Cut/Copy/Paste now works across Friendly File Explorer tabs: cut or copy in one tab and paste in another (including into a specific subfolder via the context menu). The clipboard is shared across all tabs in the window by default; disable the new `fexp.clipboard.shareAcrossTabs` setting (default `true`) to keep each tab's clipboard separate. Changing the setting resets clipboard contents, and closing the last tab clears the shared clipboard.
+- Recursive view toolbar: **Expand All** / **Collapse All** buttons now use clearly drawn list-with-chevron icons and visible text labels ("Expand all" / "Collapse all", 全部展开 / 全部折叠), so they no longer rely on an ambiguous icon alone.
+- New setting `fexp.recursive.showEmptyFolders` (default `false`) lists folders that contain no files directly, including empty folders, as 0-file groups in Recursive view. The opt-in folder walk uses bounded concurrency and respects `files.exclude` / `search.exclude`.
+- Context menu **Delete** removes the right-clicked file, folder, or recursive folder bar (or the whole selection when right-clicked on a selected item or empty space), with the same confirmation and Trash behavior as the toolbar button and `Delete` key. Pressing `Delete` while the menu is open follows the menu's targets. The folder currently open in the panel (including the recursive root group bar) is never deleted. The context menu now scrolls in short panels so all actions stay reachable.
+- **Move to Folder…** now opens a browsable folder picker: enter subfolders level by level, go to the parent folder, jump to the gallery root or a workspace folder, choose the folder currently shown, or still type a path directly.
+
+### Changed
+- Creating a folder in Recursive view no longer shows the "empty folders are hidden" hint when `fexp.recursive.showEmptyFolders` is enabled; the new folder appears immediately as a 0-file group.
+
 ## [1.6.8] - 2026-12-11
 ### Added
 - Folder hover cards in Grid view and folder bars in Recursive view now show how many subfolders and files the folder directly contains (`Contains 2 folders, 5 files`). The count is read lazily the first time the card is hovered, so scrolling and stat batches keep their previous cost.

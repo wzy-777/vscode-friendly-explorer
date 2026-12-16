@@ -9,6 +9,14 @@ const FEXP_LOCALE = window.__FEXP_LOCALE__ || "en-US";
 const IS_ZH = FEXP_LOCALE.toLowerCase().startsWith("zh");
 const LIST_SEPARATOR = IS_ZH ? "、" : ", ";
 
+/** Compare displayed folder paths; a trailing slash is ignored. */
+function sameDisplayedFolderPath(left, right) {
+	if (typeof left !== "string" || typeof right !== "string") { return false; }
+	const a = left.replace(/[\\/]+$/, "").toLowerCase();
+	const b = right.replace(/[\\/]+$/, "").toLowerCase();
+	return a === b;
+}
+
 function tr(key, ...args) {
 	let text = I18N[key];
 	if (typeof text !== "string") { text = key; }
@@ -192,6 +200,9 @@ function showContextMenu(x, y, items) {
 	const menu = document.createElement("div");
 	menu.className = "context-menu";
 	menu.setAttribute("role", "menu");
+	// Focusable as a fallback target when clicking the menu's own scrollbar or
+	// padding, so the focusout handler does not treat that as leaving the menu.
+	menu.tabIndex = -1;
 
 	for (const item of items) {
 		if (item.separator) {
@@ -222,6 +233,19 @@ function showContextMenu(x, y, items) {
 			event.preventDefault();
 			event.stopPropagation();
 			hideContextMenu();
+			return;
+		}
+		const deleteKey = event.key === "Delete"
+			|| (isMac && event.key === "Backspace" && !event.metaKey);
+		if (deleteKey) {
+			event.preventDefault();
+			event.stopPropagation();
+			const targets = gContextMenuTargets;
+			hideContextMenu();
+			if (!gOperationBusy && !gPastePending && targets && !targets.rootGroup
+				&& targets.ids.length > 0) {
+				EventListener.deleteItems(targets.ids);
+			}
 			return;
 		}
 		if (event.key === "ArrowDown") {
@@ -739,7 +763,7 @@ class DOMManager {
 					break;
 				}
 			}
-			if (entry.collapsed) {
+			if (entry.collapsed || entry.rows === 0) {
 				return {
 					kind: "group",
 					id: entry.group.id,
@@ -799,7 +823,7 @@ class DOMManager {
 				window.scrollTo(0, Math.max(0, contentTop + entry.top + groupOffset - sticky));
 				return true;
 			}
-			if (entry.collapsed) {
+			if (entry.collapsed || entry.rows === 0) {
 				// Its item is hidden now; show the group header instead.
 				window.scrollTo(0, Math.max(0, contentTop + entry.top - sticky));
 				return true;
@@ -1247,12 +1271,16 @@ class DOMManager {
 		let top = 0;
 		for (const group of gView.groups || []) {
 			const collapsed = gCollapsedGroups.has(group.id);
-			const rows = Math.max(1, Math.ceil(group.imageIds.length / cols));
-			const expandedHeight = GROUP_BAR_HEIGHT + GROUP_BORDER
-				+ GRID_PADDING * 2
-				+ rows * GRID_ROW_HEIGHT
-				+ Math.max(0, rows - 1) * GRID_GAP;
-			const height = collapsed
+			// Empty-folder groups (showEmptyFolders) only render their bar.
+			const rows = group.imageIds.length === 0
+				? 0
+				: Math.max(1, Math.ceil(group.imageIds.length / cols));
+			const expandedHeight = GROUP_BAR_HEIGHT + GROUP_BORDER + (rows > 0
+				? GRID_PADDING * 2
+					+ rows * GRID_ROW_HEIGHT
+					+ Math.max(0, rows - 1) * GRID_GAP
+				: 0);
+			const height = collapsed || rows === 0
 				? GROUP_BAR_HEIGHT + GROUP_BORDER
 				: expandedHeight;
 			entries.push({ group, top, height, rows, collapsed, cols });
@@ -1410,17 +1438,24 @@ class DOMManager {
 
 	static updateGroupBar(rendered, group) {
 		const collapsed = gCollapsedGroups.has(group.id);
+		const n = group.imageIds.length;
+		const empty = n === 0;
 		rendered.section.classList.toggle("collapsed", collapsed);
+		rendered.section.classList.toggle("empty", empty);
 		rendered.section.classList.toggle("cut", gCutIds.has(group.id));
 		DOMManager.setBarCollapsed(rendered.bar, collapsed);
+		if (empty) { rendered.bar.dataset.empty = "1"; }
+		else { delete rendered.bar.dataset.empty; }
 		const title = rendered.bar.querySelector(".folder-bar-title");
 		if (title && title.textContent !== group.label) {
 			title.textContent = group.label;
 		}
 		const count = rendered.bar.querySelector(".folder-bar-count");
 		if (count) {
-			const n = group.imageIds.length;
-			const text = `${n} file${n === 1 ? "" : "s"}`;
+			const text = tr(
+				n === 1 ? "html.folderBar.fileCountOne" : "html.folderBar.fileCountOther",
+				n,
+			);
 			if (count.textContent !== text) { count.textContent = text; }
 		}
 		rendered.bar.dataset.id = group.id;
@@ -1430,7 +1465,7 @@ class DOMManager {
 		const rendered = gRenderedGroups.get(entry.group.id);
 		if (!rendered) { return; }
 		const grid = rendered.grid;
-		if (entry.collapsed) {
+		if (entry.collapsed || entry.rows === 0) {
 			DOMManager.releaseGroupItems(rendered);
 			grid.replaceChildren();
 			grid.style.paddingTop = "";
@@ -1634,7 +1669,7 @@ class DOMManager {
 		const cols = computeGroupCols(contentElement);
 		const groups = [];
 		for (const group of (gView.groups || [])) {
-			if (gCollapsedGroups.has(group.id)) { continue; }
+			if (gCollapsedGroups.has(group.id) || group.imageIds.length === 0) { continue; }
 			groups.push({ ids: group.imageIds, cols });
 		}
 		return groups;
@@ -2006,7 +2041,15 @@ class EventListener {
 			if (gMarquee) { gMarquee.rects = null; }
 			DOMManager.scheduleRender();
 		}, { passive: true });
-		window.addEventListener("scroll", hideContextMenu, true);
+		window.addEventListener("scroll", event => {
+			// Scrolling inside a long context menu must not close it.
+			const target = event.target;
+			if (gContextMenuElement && target && typeof target.nodeType === "number"
+				&& gContextMenuElement.contains(target)) {
+				return;
+			}
+			hideContextMenu();
+		}, true);
 		window.addEventListener("blur", () => {
 			if (gMarquee) { EventListener.onMarqueeUp(); }
 			hideContextMenu();
@@ -2125,6 +2168,10 @@ class EventListener {
 		if (!section) { return; }
 
 		const groupId = section.dataset.id;
+		// An empty-folder group has nothing to expand or collapse; its bar is
+		// still navigable by double-click and usable as a drop target.
+		const group = gGroupById.get(groupId);
+		if (group && group.imageIds.length === 0) { return; }
 		const collapsed = !gCollapsedGroups.has(groupId);
 		if (collapsed) { gCollapsedGroups.add(groupId); }
 		else { gCollapsedGroups.delete(groupId); }
@@ -2141,6 +2188,7 @@ class EventListener {
 		// re-anchor (that used to snap the viewport to the current group header).
 		let changed = false;
 		for (const group of gView.groups) {
+			if (group.imageIds.length === 0) { continue; }
 			if (gCollapsedGroups.has(group.id) !== collapsed) {
 				changed = true;
 				break;
@@ -2149,6 +2197,7 @@ class EventListener {
 		if (!changed) { return; }
 		const anchor = DOMManager.captureAnchor();
 		for (const group of gView.groups) {
+			if (group.imageIds.length === 0) { continue; }
 			if (collapsed) { gCollapsedGroups.add(group.id); }
 			else { gCollapsedGroups.delete(group.id); }
 		}
@@ -2921,6 +2970,13 @@ class EventListener {
 			? contextId
 			: (gSelection.size === 1 ? [...gSelection][0] : undefined);
 		const copyIds = EventListener.orderIdsForCopy(ids);
+		// In Recursive view, files directly under the root form a group bar
+		// whose folder is the open root itself; deleting it would wipe the
+		// gallery root, so the menu disables Delete there (the extension
+		// refuses it as well).
+		const rootGroupContext = gViewMode === "recursive"
+			&& folderItem !== null
+			&& sameDisplayedFolderPath(folderItem.dataset.path, gRoot.path);
 
 		showContextMenu(event.clientX, event.clientY, [
 			{
@@ -2955,6 +3011,11 @@ class EventListener {
 				disabled: revealId === undefined,
 				action: () => EventListener.renameItem(revealId),
 			},
+			{
+				label: tr("webview.menu.delete"),
+				disabled: ids.length === 0 || gOperationBusy || gPastePending || rootGroupContext,
+				action: () => EventListener.deleteItems(ids),
+			},
 			{ separator: true },
 			{
 				label: tr("webview.menu.copyPath"),
@@ -2980,7 +3041,7 @@ class EventListener {
 		]);
 		// Keyboard Cut/Copy/Paste while this menu is open acts on what the menu
 		// shows (the right-clicked item/folder), not the background selection.
-		gContextMenuTargets = { ids, targetFolderId };
+		gContextMenuTargets = { ids, targetFolderId, rootGroup: rootGroupContext };
 	}
 
 	static cutItems(ids) {
@@ -3129,16 +3190,21 @@ class EventListener {
 		});
 	}
 
-	static deleteSelection() {
-		if (gSelection.size === 0) { return; }
+	static deleteItems(ids) {
+		if (!Array.isArray(ids) || ids.length === 0) { return; }
 		// Show progress right away: the confirmation dialog and the delete
 		// round-trips can take a moment on remote file systems. Background
 		// metadata batches must not hide this spinner (see renderLoading).
 		DOMManager.beginOperation();
 		vscode.postMessage({
 			command: "POST.gallery.deleteItems",
-			ids: [...gSelection],
+			ids,
 		});
+	}
+
+	static deleteSelection() {
+		if (gSelection.size === 0) { return; }
+		EventListener.deleteItems([...gSelection]);
 	}
 
 	static onKeyDown(event) {

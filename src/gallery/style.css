@@ -78,6 +78,23 @@ img {
 	display: block;
 }
 
+/* Icon + visible label: the Expand All / Collapse All buttons must read
+   clearly without relying on remembering an icon. */
+.toolbar-button.toolbar-labelled {
+	gap: 4px;
+	padding: 4px 7px;
+	font-family: inherit;
+	font-size: 12px;
+	font-weight: 400;
+	line-height: 16px;
+	white-space: nowrap;
+}
+
+.toolbar-button-label {
+	display: inline-block;
+	line-height: 16px;
+}
+
 .current-path {
 	flex: 1 1 240px;
 	min-width: 140px;
@@ -505,8 +522,14 @@ select option {
 	padding: 10px;
 }
 
-.folder-group.collapsed .group-grid {
+.folder-group.collapsed .group-grid,
+.folder-group.empty .group-grid {
 	display: none;
+}
+
+/* Empty-folder groups have no items to expand/collapse. */
+.folder-bar[data-empty="1"] .folder-arrow {
+	visibility: hidden;
 }
 
 .folder-icon {
@@ -724,6 +747,9 @@ body.vscode-light .list-file-icon {
 	position: fixed;
 	z-index: 3000;
 	min-width: 160px;
+	max-height: calc(100vh - 8px);
+	overflow-y: auto;
+	overscroll-behavior: contain;
 	padding: 4px;
 	border: 1px solid var(--vscode-menu-border, transparent);
 	border-radius: 5px;

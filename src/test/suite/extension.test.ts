@@ -122,6 +122,20 @@ suite('wzy-777.friendly-explorer: Extension Test Suite', () => {
 		}
 	});
 
+	test('utils.isSameFolderUri()', () => {
+		const root = vscode.Uri.parse('file:///home/user/photos');
+		assert.isTrue(utils.isSameFolderUri(root, root));
+		assert.isFalse(utils.isSameFolderUri(vscode.Uri.parse('file:///home/user/photos2'), root));
+		assert.isFalse(utils.isSameFolderUri(vscode.Uri.parse('file:///home/user/photos/sub'), root));
+
+		if (process.platform === 'win32') {
+			assert.isTrue(utils.isSameFolderUri(
+				vscode.Uri.parse('file:///C:/Photos/'),
+				vscode.Uri.parse('file:///c:/photos'),
+			));
+		}
+	});
+
 	test('utils.resolveFolderPath()', () => {
 		const root = vscode.Uri.parse('file:///home/user/work');
 		assert.strictEqual(utils.resolveFolderPath(root, ' /home/user/photos ')?.path, '/home/user/photos');

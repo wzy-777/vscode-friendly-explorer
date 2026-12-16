@@ -302,6 +302,15 @@ export function isEqualOrParentUri(uri: vscode.Uri, parent: vscode.Uri) {
 	return uriPath === parentPath || uriPath.startsWith(parentPath + '/');
 }
 
+/**
+ * Whether two URIs designate the same folder. Two-way containment also
+ * normalizes trailing slashes and Windows drive-letter/UNC casing, and is the
+ * guard used to refuse renaming or deleting the folder open in the gallery.
+ */
+export function isSameFolderUri(first: vscode.Uri, second: vscode.Uri) {
+	return isEqualOrParentUri(first, second) && isEqualOrParentUri(second, first);
+}
+
 function normalizePosixPath(input: string) {
 	const normalized = path.posix.normalize(input);
 	// Keep a trailing slash on drive roots ("/c:") so Uri.path stays `file:///c:/`.
@@ -588,15 +597,110 @@ export async function readFolder(folderUri: vscode.Uri): Promise<TFolder> {
 /** Default collation; same ordering as the argument-less localeCompare(). */
 const pathCollator = new Intl.Collator();
 
+export type TRecursiveScanOptions = {
+	/**
+	 * Include folders that contain no files directly as groups with zero
+	 * images (empty folders and intermediate folders). Defaults to false,
+	 * matching the original "only folders with files" listing.
+	 */
+	includeEmptyFolders?: boolean;
+};
+
+/** Bounded parallelism for the optional empty-folder directory walk. */
+const FOLDER_SCAN_CONCURRENCY = 16;
+
+function folderPathKey(rootUri: vscode.Uri, folderPath: string) {
+	return isWindowsFileUri(rootUri) ? folderPath.toLowerCase() : folderPath;
+}
+
+function isExcludedFolder(relativePath: string, patterns: readonly string[]) {
+	return matchesScanExclude(relativePath, patterns)
+		|| matchesScanExclude(`${relativePath}/`, patterns);
+}
+
+/**
+ * Walk every folder below `rootUri` and create empty groups for folders that
+ * `findFiles` did not report (it returns files only). Excluded folders are
+ * pruned with the same patterns passed to `findFiles`; symlinked directories
+ * are listed if they are visible but not traversed (avoids cycles).
+ */
+async function collectFolderGroups(
+	rootUri: vscode.Uri,
+	existingGroups: readonly TImageGroup[],
+	excludePatterns: readonly string[],
+	token?: vscode.CancellationToken,
+): Promise<TImageGroup[]> {
+	const known = new Set(existingGroups.map(group => folderPathKey(rootUri, group.path)));
+	const discovered: TImageGroup[] = [];
+	let frontier: Array<{ uri: vscode.Uri, relative: string }> = [
+		{ uri: rootUri, relative: '' },
+	];
+	const isCancelled = () => token?.isCancellationRequested === true;
+
+	while (frontier.length > 0 && !isCancelled()) {
+		const level = frontier;
+		frontier = [];
+		const results = await mapConcurrent(level, FOLDER_SCAN_CONCURRENCY, async parent => {
+			// mapConcurrent keeps dispatching every item of the level, so bail
+			// out per item without touching the file system once cancelled.
+			if (isCancelled()) { return []; }
+			let entries: [string, vscode.FileType][];
+			try {
+				entries = await vscode.workspace.fs.readDirectory(parent.uri);
+			} catch {
+				// A disappeared or unreadable folder contributes no groups; any
+				// files findFiles already returned for it keep their own group.
+				return [];
+			}
+			if (isCancelled()) { return []; }
+			const children: Array<{ uri: vscode.Uri, relative: string }> = [];
+			for (const [name, type] of entries) {
+				if (isCancelled()) { return children; }
+				if ((type & vscode.FileType.Directory) === 0) { continue; }
+				const relative = parent.relative ? `${parent.relative}/${name}` : name;
+				if (isExcludedFolder(relative, excludePatterns)) { continue; }
+				const uri = vscode.Uri.joinPath(parent.uri, name);
+				const key = folderPathKey(rootUri, uri.path);
+				if (!known.has(key)) {
+					known.add(key);
+					discovered.push({
+						id: hash256(uri.toString()),
+						uri,
+						path: uri.path,
+						name,
+						mtime: 0,
+						ctime: 0,
+						statsLoaded: false,
+						images: [],
+					});
+				}
+				if ((type & vscode.FileType.SymbolicLink) === 0) {
+					children.push({ uri, relative });
+				}
+			}
+			return children;
+		});
+		if (isCancelled()) { break; }
+		for (const children of results) {
+			for (const child of children) { frontier.push(child); }
+		}
+	}
+	return discovered;
+}
+
 /**
  * Recursively collect all files under `rootUri`, grouped by their containing
  * folder. Groups are returned in path order (files are sorted by the sorter
  * later). Like `readFolder()` this does not stat the files; the caller
  * hydrates size/mtime/ctime with `statAll()`.
+ *
+ * With `options.includeEmptyFolders`, folders without direct files are added
+ * as groups with no images.
  */
 export async function readRecursiveGroups(
 	rootUri: vscode.Uri,
 	token?: vscode.CancellationToken,
+	options?: TRecursiveScanOptions,
 ): Promise<TImageGroup[]> {
 	// `findFiles` only returns files (not folders). Pass files.exclude +
 	// search.exclude explicitly: with no exclude it would only apply
@@ -653,7 +757,11 @@ export async function readRecursiveGroups(
 		});
 	}
 
-	return [...groups.values()].sort((a, b) => pathCollator.compare(a.path, b.path));
+	const allGroups = [...groups.values()];
+	if (options?.includeEmptyFolders) {
+		allGroups.push(...await collectFolderGroups(rootUri, allGroups, excludePatterns, token));
+	}
+	return allGroups.sort((a, b) => pathCollator.compare(a.path, b.path));
 }
 
 /** A TFolder with no direct contents; the recursive view only needs its root name/path. */

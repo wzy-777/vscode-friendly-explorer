@@ -20,11 +20,19 @@ import {
 	ThumbnailStore,
 	TThumbnailBucket,
 } from './thumbnails';
+import {
+	clipboardMatches,
+	clipboardStateMessage,
+	GalleryClipboard,
+	TClipboardState,
+} from './clipboard';
 
 export let disposable: vscode.Disposable;
 
 /** Shared by every gallery panel; lives for the extension session. */
 let thumbnailStore: ThumbnailStore | undefined;
+/** Shared by every gallery panel when `fexp.clipboard.shareAcrossTabs` is on. */
+const panelClipboard = new GalleryClipboard<GalleryWebview>(true);
 
 function readThumbnailConfig() {
 	const config = vscode.workspace.getConfiguration('fexp');
@@ -42,8 +50,26 @@ function readImagePrefetchPx() {
 	return Math.max(0, Math.min(800, value));
 }
 
+/** Whether Recursive view also lists folders that contain no files directly. */
+function readRecursiveShowEmptyFolders() {
+	return vscode.workspace.getConfiguration('fexp')
+		.get<boolean>('recursive.showEmptyFolders', false);
+}
+
+/** Whether Cut/Copy in one gallery tab can be pasted in another tab. */
+function readShareClipboardAcrossTabs() {
+	return vscode.workspace.getConfiguration('fexp')
+		.get<boolean>('clipboard.shareAcrossTabs', true);
+}
+
 export function activate(context: vscode.ExtensionContext) {
 	thumbnailStore = new ThumbnailStore(context);
+	panelClipboard.setShared(readShareClipboardAcrossTabs());
+	const clipboardConfig = vscode.workspace.onDidChangeConfiguration(event => {
+		if (event.affectsConfiguration('fexp.clipboard.shareAcrossTabs')) {
+			panelClipboard.setShared(readShareClipboardAcrossTabs());
+		}
+	});
 	const thumbnailConfig = readThumbnailConfig();
 	if (thumbnailConfig.enabled) {
 		// Fire-and-forget: never delay activation or a panel on disk cleanup.
@@ -80,13 +106,14 @@ export function activate(context: vscode.ExtensionContext) {
 			vscode.window.showInformationMessage(t('gallery.thumbnails.cleared'));
 		},
 	);
-	disposable = vscode.Disposable.from(command, clearThumbnails);
+	disposable = vscode.Disposable.from(command, clearThumbnails, clipboardConfig);
 	context.subscriptions.push(disposable);
 	reporter.sendTelemetryEvent('gallery.activate');
 }
 
 export function deactivate() {
 	thumbnailStore = undefined;
+	panelClipboard.reset();
 	if (!disposable) { return; }
 	disposable.dispose();
 	reporter.sendTelemetryEvent('gallery.deactivate');
@@ -121,6 +148,13 @@ type TItem = {
 
 /** An entry remembered by Cut/Copy; URIs survive navigation, ids do not. */
 type TClipboardItem = TItem;
+
+/** Actions attached to rows of the Move to Folder folder browser. */
+type TMovePickAction = "select" | "navigate" | "input";
+type TMovePickItem = vscode.QuickPickItem & {
+	action?: TMovePickAction,
+	uri?: vscode.Uri,
+};
 
 function itemKindLabel(kind: TItem["kind"]) {
 	return kind === "folder" ? t('itemKind.folder')
@@ -216,8 +250,6 @@ class GalleryWebview {
 	private activeCountsCache: { generation: number, folders: number, imageCount: number, fileCount: number } | undefined;
 	/** Cached fast-path probe. Only successful probes are kept; failures are retried. */
 	private fastOperationsProbe: { key: string, usable: boolean } | undefined;
-	/** Cut/Copy clipboard; stored as URIs so navigating does not invalidate it. */
-	private clipboard: { items: TClipboardItem[], isCut: boolean } | undefined;
 	private pasteInProgress = false;
 	private htmlProvider: HTMLProvider | undefined;
 	/** Directories the webview may load resources from; grows when navigating outside them. */
@@ -453,6 +485,7 @@ class GalleryWebview {
 			this.disposables,
 		);
 		this.panel.onDidDispose(() => this.dispose(), undefined, this.disposables);
+		panelClipboard.attach(this, () => this.syncClipboardState());
 		vscode.workspace.onDidChangeConfiguration(event => {
 			let changed = false;
 			if (event.affectsConfiguration('fexp.thumbnails.enabled')) {
@@ -464,6 +497,10 @@ class GalleryWebview {
 			}
 			if (event.affectsConfiguration('fexp.imagePrefetchPx')) {
 				this.imagePrefetchPx = readImagePrefetchPx();
+				changed = true;
+			}
+			if (event.affectsConfiguration('fexp.recursive.showEmptyFolders')
+				&& this.viewMode === 'recursive') {
 				changed = true;
 			}
 			if (event.affectsConfiguration('fexp.thumbnails.maxCacheMB')
@@ -782,7 +819,7 @@ class GalleryWebview {
 				// the user just left. A menu with an explicit folder target
 				// must not wait: after the navigation commits that id no longer
 				// resolves against the new listing.
-				const clipboard = this.clipboard;
+				const clipboard = panelClipboard.get(this);
 				if (message.settleNavigation === true) {
 					await this.navigationQueue;
 					if (this.disposed) { return; }
@@ -950,7 +987,11 @@ class GalleryWebview {
 				const images = query.length === 0 || labelMatches
 					? group.images
 					: group.images.filter(image => matches(image.name));
-				if (images.length === 0) { continue; }
+				// Empty-folder groups (showEmptyFolders) stay visible only in the
+				// unfiltered listing: an active search counts matching files.
+				if (images.length === 0 && (query.length > 0 || group.images.length > 0)) {
+					continue;
+				}
 				this.groupById.set(group.id, { group, label, images });
 				for (const image of images) { this.itemById.set(image.id, image); }
 				this.visibleGroups.push({
@@ -1095,7 +1136,9 @@ class GalleryWebview {
 		try {
 			this.statsChangedUris = changedSnapshot;
 			if (recursive) {
-				const groups = await utils.readRecursiveGroups(rootUri, token);
+				const groups = await utils.readRecursiveGroups(rootUri, token, {
+					includeEmptyFolders: readRecursiveShowEmptyFolders(),
+				});
 				// findFiles returns an empty list for a missing root instead of
 				// throwing; stat so a deleted folder is distinguishable from an
 				// empty tree. Only FileNotFound may veto the empty scan.
@@ -1537,7 +1580,9 @@ class GalleryWebview {
 		try {
 			if (recursive) {
 				// The recursive view only needs the root name/path from this.contents.
-				groups = await utils.readRecursiveGroups(uri, token);
+				groups = await utils.readRecursiveGroups(uri, token, {
+					includeEmptyFolders: readRecursiveShowEmptyFolders(),
+				});
 				// findFiles returns [] for a missing root; stat to distinguish
 				// a deleted folder from an empty tree. Only FileNotFound may
 				// abort the navigation.
@@ -1888,8 +1933,20 @@ class GalleryWebview {
 	}
 
 	private async deleteItems(ids: unknown[], webview: vscode.Webview) {
-		const items = this.resolveItems(ids);
+		// Resolve against the listing the webview is showing: unlike
+		// resolveItems(), this also includes recursive folder bars (including
+		// empty-folder groups) so right-click Delete can remove the folder.
+		const items = this.resolveDisplayedItems(ids);
 		if (items.length === 0) { this.postError(webview); return; }
+		// Files directly in the gallery root produce a group bar whose folder
+		// is the root itself; deleting it recursively would wipe the folder
+		// open in the panel (same case renameItem() refuses).
+		if (items.some(item => item.kind === "folder"
+			&& utils.isSameFolderUri(item.uri, this.rootUri))) {
+			vscode.window.showErrorMessage(t('gallery.error.cannotDeleteRoot'));
+			this.postError(webview);
+			return;
+		}
 		const itemIds = new Set(items.map(item => item.id));
 
 		// In a remote workspace the extension host sees remote files as `file:`
@@ -2028,39 +2085,144 @@ class GalleryWebview {
 		);
 	}
 
-	/** QuickPick of the gallery root, workspace folders and an arbitrary path. */
-	private async pickMoveTargetFolder(items: readonly TItem[]): Promise<vscode.Uri | undefined> {
-		const picks: Array<vscode.QuickPickItem & { target?: vscode.Uri }> = [];
-		const seen = new Set<string>();
-		const addPick = (label: string, description: string, uri: vscode.Uri) => {
-			// Windows drive letters/UNC authorities are case-insensitive.
-			const key = utils.isWindowsFileUri(uri) ? uri.toString().toLowerCase() : uri.toString();
-			if (seen.has(key)) { return; }
-			seen.add(key);
-			picks.push({ label, description, target: uri });
-		};
-		addPick(
-			`$(folder) ${utils.getUriName(this.rootUri)}`,
-			t('gallery.quickPick.currentGalleryFolder'),
-			this.rootUri,
-		);
-		for (const folder of vscode.workspace.workspaceFolders ?? []) {
-			addPick(`$(folder) ${folder.name}`, utils.getAbsolutePath(folder.uri), folder.uri);
-		}
-		picks.push({
-			label: t('gallery.quickPick.enterFolderPath'),
-			description: t('gallery.quickPick.enterFolderPathDescription'),
-		});
+	/** Windows drive letters and UNC authorities compare case-insensitively. */
+	private static folderUriKey(uri: vscode.Uri) {
+		return utils.isWindowsFileUri(uri) ? uri.toString().toLowerCase() : uri.toString();
+	}
 
-		const picked = await vscode.window.showQuickPick(picks, {
-			placeHolder: items.length === 1
-				? t('gallery.quickPick.moveOne.placeholder', items[0].name)
-				: t('gallery.quickPick.moveMany.placeholder', items.length),
-			matchOnDescription: true,
-		});
-		if (!picked) { return undefined; }
-		if (picked.target) { return picked.target; }
-		return this.promptMoveTargetPath();
+	/** Direct subfolders of `folderUri` sorted by name, or undefined if unreadable. */
+	private async readSubfolders(folderUri: vscode.Uri): Promise<vscode.Uri[] | undefined> {
+		try {
+			const entries = await vscode.workspace.fs.readDirectory(folderUri);
+			return entries
+				.filter(([, type]) => (type & vscode.FileType.Directory) !== 0)
+				.map(([name]) => name)
+				.sort((a, b) => a.localeCompare(b, undefined, { numeric: true }))
+				.map(name => vscode.Uri.joinPath(folderUri, name));
+		} catch {
+			return undefined;
+		}
+	}
+
+	/**
+	 * Browse folders in a QuickPick (like VS Code's Open Folder): subfolders
+	 * are listed and selecting one enters it; "Use this folder" selects the
+	 * folder currently shown. Workspace folders and the gallery root stay one
+	 * click away, and a path can still be typed directly.
+	 */
+	private async pickMoveTargetFolder(items: readonly TItem[]): Promise<vscode.Uri | undefined> {
+		const start = this.rootUri;
+		let current = start;
+		const placeholder = items.length === 1
+			? t('gallery.quickPick.moveOne.placeholder', items[0].name)
+			: t('gallery.quickPick.moveMany.placeholder', items.length);
+
+		while (!this.disposed) {
+			const subfolders = await this.readSubfolders(current);
+			if (!subfolders) {
+				vscode.window.showErrorMessage(
+					t('gallery.error.folderNotFound', utils.getAbsolutePath(current))
+				);
+				if (GalleryWebview.folderUriKey(current) === GalleryWebview.folderUriKey(start)) {
+					return this.promptMoveTargetPath();
+				}
+				current = start;
+				continue;
+			}
+
+			const picks: TMovePickItem[] = [];
+			const currentPath = utils.getAbsolutePath(current);
+			const isRoot = GalleryWebview.folderUriKey(current)
+				=== GalleryWebview.folderUriKey(start);
+			picks.push({
+				label: t('gallery.quickPick.selectThisFolder'),
+				description: isRoot
+					? `${currentPath} · ${t('gallery.quickPick.currentGalleryFolder')}`
+					: currentPath,
+				action: "select",
+			});
+
+			const parent = utils.getParentUri(current);
+			if (parent) {
+				picks.push({
+					label: t('gallery.quickPick.parentFolder'),
+					description: utils.getAbsolutePath(parent),
+					action: "navigate",
+					uri: parent,
+				});
+			}
+
+			const shortcuts: TMovePickItem[] = [];
+			const seenShortcuts = new Set<string>([GalleryWebview.folderUriKey(current)]);
+			if (!isRoot) {
+				seenShortcuts.add(GalleryWebview.folderUriKey(start));
+				shortcuts.push({
+					label: `$(folder-opened) ${utils.getUriName(start)}`,
+					description: `${utils.getAbsolutePath(start)} · ${t('gallery.quickPick.currentGalleryFolder')}`,
+					action: "navigate",
+					uri: start,
+				});
+			}
+			for (const folder of vscode.workspace.workspaceFolders ?? []) {
+				const key = GalleryWebview.folderUriKey(folder.uri);
+				if (seenShortcuts.has(key)) { continue; }
+				seenShortcuts.add(key);
+				shortcuts.push({
+					label: `$(folder) ${folder.name}`,
+					description: utils.getAbsolutePath(folder.uri),
+					action: "navigate",
+					uri: folder.uri,
+				});
+			}
+			if (shortcuts.length > 0) {
+				picks.push({
+					label: t('gallery.quickPick.shortcuts'),
+					kind: vscode.QuickPickItemKind.Separator,
+				});
+				picks.push(...shortcuts);
+			}
+
+			if (subfolders.length > 0) {
+				picks.push({
+					label: t('gallery.quickPick.subfolders'),
+					kind: vscode.QuickPickItemKind.Separator,
+				});
+				for (const uri of subfolders) {
+					picks.push({
+						label: `$(folder) ${utils.getUriName(uri)}`,
+						description: utils.getAbsolutePath(uri),
+						action: "navigate",
+						uri,
+					});
+				}
+			} else {
+				picks.push({
+					label: t('gallery.quickPick.noSubfolders'),
+					description: currentPath,
+				});
+			}
+
+			picks.push({
+				label: t('gallery.quickPick.enterFolderPath'),
+				description: t('gallery.quickPick.enterFolderPathDescription'),
+				action: "input",
+			});
+
+			const picked = await vscode.window.showQuickPick(picks, {
+				title: `${t('gallery.quickPick.browseTitle')} — ${currentPath}`,
+				placeHolder: placeholder,
+				matchOnDescription: true,
+			});
+			if (!picked) { return undefined; }
+			if (picked.kind === vscode.QuickPickItemKind.Separator) { continue; }
+			if (picked.action === "select") { return current; }
+			if (picked.action === "input") { return this.promptMoveTargetPath(); }
+			if (picked.action === "navigate" && picked.uri) {
+				current = picked.uri;
+			}
+			// An informational row (e.g. "No subfolders") reopens the picker.
+		}
+		return undefined;
 	}
 
 	/** Ask for a folder path until an existing folder is entered (Esc cancels). */
@@ -2263,14 +2425,13 @@ class GalleryWebview {
 
 	private postClipboardState(webview: vscode.Webview) {
 		if (this.disposed) { return; }
-		const items = this.clipboard?.items ?? [];
-		webview.postMessage({
-			command: "POST.gallery.clipboardState",
-			count: items.length,
-			isCut: this.clipboard?.isCut === true,
-			// Cut items are dimmed; copied items are not.
-			ids: this.clipboard?.isCut ? items.map(item => item.id) : [],
-		});
+		webview.postMessage(clipboardStateMessage(panelClipboard.get(this)));
+	}
+
+	/** Re-post this panel's clipboard after a shared change from another panel. */
+	private syncClipboardState() {
+		if (this.disposed || !this.panel) { return; }
+		this.postClipboardState(this.panel.webview);
 	}
 
 	private setClipboard(ids: unknown[], isCut: boolean, webview: vscode.Webview) {
@@ -2282,8 +2443,8 @@ class GalleryWebview {
 			this.postError(webview);
 			return;
 		}
-		this.clipboard = { items, isCut };
-		this.postClipboardState(webview);
+		// Notifies this panel, and every panel when the clipboard is shared.
+		panelClipboard.set(this, { items, isCut });
 
 		const folderCount = items.filter(item => item.kind === "folder").length;
 		reporter.sendTelemetryEvent(
@@ -2313,7 +2474,7 @@ class GalleryWebview {
 	private async pasteClipboard(
 		targetFolderId: unknown,
 		webview: vscode.Webview,
-		clipboard: { items: TClipboardItem[], isCut: boolean } | undefined,
+		clipboard: TClipboardState | undefined,
 	) {
 		if (!clipboard || clipboard.items.length === 0) {
 			this.postError(webview);
@@ -2436,26 +2597,20 @@ class GalleryWebview {
 			// new clipboard object, and re-sorting can change the resolved
 			// order. Either way those source URIs were just moved, so the
 			// clipboard must be cleared.
-			const snapshotIds = new Set(clipboard.items.map(item => item.id));
-			const currentUris = new Map<string, string>();
-			for (const item of this.clipboard?.items ?? []) {
-				currentUris.set(item.id, item.uri.toString());
-			}
-			const clipboardStillMatches = this.clipboard !== undefined
-				&& this.clipboard.isCut === clipboard.isCut
-				&& this.clipboard.items.length === snapshotIds.size
-				&& this.clipboard.items.every(item =>
-					snapshotIds.has(item.id)
-					&& currentUris.get(item.id) === item.uri.toString());
+			const clipboardStillMatches = clipboardMatches(
+				panelClipboard.get(this),
+				clipboard,
+			);
 			if (isCut && clipboardStillMatches) {
 				// Keep only items that failed, so the user can retry the paste.
 				const failedItems = usable
 					.filter((_, index) => typeof results[index] === "string")
 					.map(entry => entry.item);
-				this.clipboard = failedItems.length > 0
+				// Notifies every panel when the clipboard is shared, so another
+				// tab's Cut dimming clears as soon as this paste succeeds.
+				panelClipboard.set(this, failedItems.length > 0
 					? { items: failedItems, isCut: true }
-					: undefined;
-				this.postClipboardState(webview);
+					: undefined);
 			}
 
 			await this.refresh(webview, true);
@@ -2643,7 +2798,7 @@ class GalleryWebview {
 						"created": "true",
 					});
 					await this.refresh(webview);
-					if (this.viewMode === "recursive") {
+					if (this.viewMode === "recursive" && !readRecursiveShowEmptyFolders()) {
 						vscode.window.showInformationMessage(parentIsRoot
 							? t('gallery.info.createdFolderRoot', name)
 							: t('gallery.info.createdFolderInRecursive', name, parentName)
@@ -2685,8 +2840,7 @@ class GalleryWebview {
 		}
 		// Two-way containment = same folder (URI strings can differ in drive
 		// letter case between the workspace root and findFiles results).
-		if (utils.isEqualOrParentUri(item.uri, this.rootUri)
-			&& utils.isEqualOrParentUri(this.rootUri, item.uri)) {
+		if (utils.isSameFolderUri(item.uri, this.rootUri)) {
 			vscode.window.showErrorMessage(t('gallery.error.cannotRenameRoot'));
 			this.postError(webview);
 			return;
@@ -2890,7 +3044,7 @@ class GalleryWebview {
 		this.clearFolderCounts();
 		this.itemById.clear();
 		this.groupById.clear();
-		this.clipboard = undefined;
+		panelClipboard.detach(this);
 		this.pasteInProgress = false;
 		this.expectedWatcherUris.clear();
 		this.expectedWatcherFolders.clear();
