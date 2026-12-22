@@ -218,6 +218,7 @@ function showContextMenu(x, y, items) {
 		button.setAttribute("role", "menuitem");
 		button.textContent = item.label;
 		button.disabled = item.disabled === true;
+		if (item.command) { button.dataset.menuCommand = item.command; }
 		button.addEventListener("click", () => {
 			if (item.disabled) { return; }
 			hideContextMenu();
@@ -330,6 +331,13 @@ function startImageLoad(image) {
 	image.dataset.real = "1";
 	image.onload = () => {
 		delete image.dataset.loading;
+		// What is actually painted (thumbnail or original) tells the marquee
+		// hit test where the scale-down image content sits inside the <img>
+		// box. The tooltip's Dimensions still use naturalSize for originals
+		// only, so a thumbnail never leaks its 448px size.
+		if (image.naturalWidth > 0 && image.naturalHeight > 0) {
+			image.dataset.renderedSize = `${image.naturalWidth} x ${image.naturalHeight}`;
+		}
 		// Only the real image's dimensions are meaningful here; the
 		// 150x150 placeholder must not leak into the metadata tooltip, and a
 		// generated thumbnail must not report its own size as the original's.
@@ -345,6 +353,7 @@ function startImageLoad(image) {
 	image.onerror = () => {
 		delete image.dataset.loading;
 		delete image.dataset.naturalSize;
+		delete image.dataset.renderedSize;
 		// A broken thumbnail falls back to the original, not to the tiny
 		// placeholder; the slot stays held until that load settles.
 		if (image.dataset.thumb === "1" && image.dataset.original) {
@@ -1124,6 +1133,23 @@ class DOMManager {
 		for (const [groupId, rendered] of gRenderedGroups) {
 			rendered.section.classList.toggle("cut", gCutIds.has(groupId));
 		}
+		DOMManager.refreshContextMenuClipboardState();
+	}
+
+	/** Keep an open context menu's Paste item in sync with shared clipboard changes. */
+	static refreshContextMenuClipboardState() {
+		if (!gContextMenuElement) { return; }
+		const paste = gContextMenuElement.querySelector(
+			".context-menu-item[data-menu-command='paste']"
+		);
+		if (!paste) { return; }
+		const disabled = gClipboard.count === 0 || gOperationBusy || gPastePending;
+		if (paste.disabled === disabled) { return; }
+		paste.disabled = disabled;
+		if (disabled && document.activeElement === paste) {
+			const next = gContextMenuElement.querySelector(".context-menu-item:not(:disabled)");
+			if (next) { next.focus(); }
+		}
 	}
 
 	static mergeCardMeta(element, meta) {
@@ -1177,6 +1203,7 @@ class DOMManager {
 		// The file may have changed; do not show stale dimensions or keep the
 		// previous failure state while the new request is in flight.
 		delete image.dataset.naturalSize;
+		delete image.dataset.renderedSize;
 		delete image.dataset.failed;
 		// Restart the load when it already started (class stays "unloaded"
 		// until onload fires) so an in-flight stale request is discarded.
@@ -1441,7 +1468,9 @@ class DOMManager {
 		const n = group.imageIds.length;
 		const empty = n === 0;
 		rendered.section.classList.toggle("collapsed", collapsed);
-		rendered.section.classList.toggle("empty", empty);
+		// Keep this distinct from the generic `.empty` message class: reusing
+		// `.empty` on the section inherited its 40px padding and opacity.
+		rendered.section.classList.toggle("is-empty", empty);
 		rendered.section.classList.toggle("cut", gCutIds.has(group.id));
 		DOMManager.setBarCollapsed(rendered.bar, collapsed);
 		if (empty) { rendered.bar.dataset.empty = "1"; }
@@ -2242,18 +2271,48 @@ class EventListener {
 		if (event.button !== 0) { return; }
 		const card = event.target.closest(".gallery-item");
 		if (card) {
-			// Shift+Click keeps its range-selection semantics on the card.
-			if (event.shiftKey || !EventListener.isCardBlankSpot(event, card)) { return; }
+			// Shift+Click keeps its range-selection semantics on the card and
+			// must not start moving the file on a little pointer jitter.
+			if (event.shiftKey) {
+				EventListener.suppressCardDragUntilRelease(card);
+				return;
+			}
+			const additive = event.ctrlKey || event.metaKey;
+			const onName = event.target.closest(".filename, .item-name, .list-row .col-name");
 			// A grid card's blank space starts a rubber band instead of moving
 			// the file, like Windows Explorer; only the rendered thumbnail or
-			// icon is a drag handle. Disable the card's HTML5 drag for this
-			// gesture (onMarqueeUp restores it).
+			// icon is a plain drag handle. Ctrl/Cmd + drag toggles a marquee
+			// from anywhere outside the selectable name, so a multi-selection
+			// drag never moves the item by accident. Disable the card's HTML5
+			// drag for this gesture (onMarqueeUp restores it).
+			if (!EventListener.isCardBlankSpot(event, card) && !(additive && !onName)) {
+				return;
+			}
 			card.draggable = false;
 			EventListener.startMarquee(event, card);
 			return;
 		}
 		if (event.target.closest("button, input, select, textarea, a")) { return; }
 		EventListener.startMarquee(event);
+	}
+
+	/**
+	 * Disable a card's HTML5 drag for the current press without suppressing
+	 * the click, so Shift+Click still applies its range selection while a
+	 * small pointer movement cannot start moving the file.
+	 */
+	static suppressCardDragUntilRelease(card) {
+		if (card.draggable === false) { return; }
+		card.draggable = false;
+		const restore = () => {
+			card.draggable = true;
+			window.removeEventListener("mouseup", restore);
+			window.removeEventListener("mousedown", restore, true);
+			window.removeEventListener("blur", restore);
+		};
+		window.addEventListener("mouseup", restore);
+		window.addEventListener("mousedown", restore, true);
+		window.addEventListener("blur", restore);
 	}
 
 	/**
@@ -2275,7 +2334,10 @@ class EventListener {
 	/**
 	 * Whether a point is on the visible part of a `scale-down` thumbnail.
 	 * Letterbox space inside the <img> box belongs to the card and starts a
-	 * marquee; the placeholder (no cached natural size) counts as the image.
+	 * marquee. `renderedSize` is recorded from the loaded thumbnail/original
+	 * so thumbnails get this check too; `naturalSize` covers originals loaded
+	 * before it existed. While neither is known (placeholder), the whole box
+	 * counts as the image.
 	 */
 	static isPointOnRenderedImage(clientX, clientY, image) {
 		const rect = image.getBoundingClientRect();
@@ -2283,7 +2345,9 @@ class EventListener {
 			|| clientY < rect.top || clientY > rect.bottom) {
 			return false;
 		}
-		const match = /^(\d+) x (\d+)$/.exec(image.dataset.naturalSize || "");
+		const match = /^(\d+) x (\d+)$/.exec(
+			image.dataset.renderedSize || image.dataset.naturalSize || ""
+		);
 		if (!match) { return true; }
 		const naturalWidth = Number(match[1]);
 		const naturalHeight = Number(match[2]);
@@ -2312,16 +2376,7 @@ class EventListener {
 			// Shift+Click is a range-selection gesture. Keep a small jitter from
 			// dragging the file, but do not treat the press as a text drag: the
 			// click must still apply the range selection.
-			card.draggable = false;
-			const restoreDraggable = () => {
-				card.draggable = true;
-				window.removeEventListener("mouseup", restoreDraggable);
-				window.removeEventListener("mousedown", restoreDraggable, true);
-				window.removeEventListener("blur", restoreDraggable);
-			};
-			window.addEventListener("mouseup", restoreDraggable);
-			window.addEventListener("mousedown", restoreDraggable, true);
-			window.addEventListener("blur", restoreDraggable);
+			EventListener.suppressCardDragUntilRelease(card);
 			return;
 		}
 		card.draggable = false;
@@ -2981,16 +3036,17 @@ class EventListener {
 		showContextMenu(event.clientX, event.clientY, [
 			{
 				label: tr("webview.menu.cut"),
-				disabled: ids.length === 0,
+				disabled: ids.length === 0 || rootGroupContext,
 				action: () => EventListener.cutItems(ids),
 			},
 			{
 				label: tr("webview.menu.copy"),
-				disabled: ids.length === 0,
+				disabled: ids.length === 0 || rootGroupContext,
 				action: () => EventListener.copyItems(ids),
 			},
 			{
 				label: tr("webview.menu.paste"),
+				command: "paste",
 				disabled: gClipboard.count === 0 || gOperationBusy || gPastePending,
 				// An empty-space menu has no explicit target: wait for an
 				// in-flight navigation just like the keyboard shortcut.
@@ -3001,7 +3057,7 @@ class EventListener {
 			},
 			{
 				label: tr("webview.menu.moveToFolder"),
-				disabled: ids.length === 0 || gOperationBusy || gPastePending,
+				disabled: ids.length === 0 || gOperationBusy || gPastePending || rootGroupContext,
 				action: () => EventListener.moveToFolder(ids),
 			},
 			{
@@ -3287,10 +3343,14 @@ class EventListener {
 					event.preventDefault();
 					if (gContextMenuElement) { hideContextMenu(); }
 					if (clipboardKey === "x") {
-						const ids = menuTargets ? menuTargets.ids : [...gSelection];
+						const ids = menuTargets
+							? (menuTargets.rootGroup ? [] : menuTargets.ids)
+							: [...gSelection];
 						if (ids.length > 0) { EventListener.cutItems(ids); }
 					} else if (clipboardKey === "c") {
-						const ids = menuTargets ? menuTargets.ids : [...gSelection];
+						const ids = menuTargets
+							? (menuTargets.rootGroup ? [] : menuTargets.ids)
+							: [...gSelection];
 						if (ids.length > 0) { EventListener.copyItems(ids); }
 					} else if (gClipboard.count > 0 && !gOperationBusy && !gPastePending) {
 						// Without an explicit folder target, paste into the

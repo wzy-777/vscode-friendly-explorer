@@ -1,5 +1,16 @@
 # Change Log
 
+## [Unreleased]
+### Changed
+- Grid/Recursive drag selection no longer turns into a file move by accident: thumbnails now report their rendered dimensions so the `scale-down` letterbox around an image counts as blank card space (plain drag starts a marquee), `Ctrl/Cmd + drag` from anywhere on a card except its name (including the thumbnail or icon) starts toggle marquee selection instead of moving the item, and holding `Shift` disables the card drag for that press so Shift+Click range selection is not lost to pointer jitter.
+
+### Fixed
+- Concurrent pastes from different tabs no longer race on the same cut/copy sources: one paste runs window-wide at a time and an overlapping request gets a "paste still in progress" message. A paste that waited for an earlier one skips a Cut clipboard already consumed by it instead of moving a stale snapshot again.
+- Pasting skips clipboard sources that no longer exist (only `FileNotFound`/`EntryNotFound`), reports how many were skipped, and removes them from the clipboard while it still matches the pasted snapshot. Delete events on the watcher schedule a short debounced re-check so vanished Cut/Copy sources disappear from the clipboard automatically without breaking atomic saves.
+- On Windows, listing IDs and clipboard matching use one canonical lowercase URI, so the same file/folder gets the same ID in Grid/List and Recursive views (e.g. workspace root `/D:/...` vs `findFiles` `/d:/...`), keeping cut dimming, paste matching and post-rename selection consistent across views and tabs.
+- The folder open in the gallery (recursive root group bar) can no longer be cut/copied or moved: the context menu disables Cut/Copy/Move for the root group and keyboard shortcuts skip it, and the extension rejects such requests with a message. An open context menu now refreshes its Paste item immediately when the shared clipboard changes from another tab.
+- Empty folders shown in Recursive view (`fexp.recursive.showEmptyFolders`) no longer inherit the empty-state message padding and opacity.
+
 ## [1.6.9] - 2026-12-16
 ### Added
 - Cut/Copy/Paste now works across Friendly File Explorer tabs: cut or copy in one tab and paste in another (including into a specific subfolder via the context menu). The clipboard is shared across all tabs in the window by default; disable the new `fexp.clipboard.shareAcrossTabs` setting (default `true`) to keep each tab's clipboard separate. Changing the setting resets clipboard contents, and closing the last tab clears the shared clipboard.

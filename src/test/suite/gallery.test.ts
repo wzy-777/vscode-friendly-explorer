@@ -6,6 +6,7 @@ import { assert } from 'chai';
 
 import CustomSorter from '../../gallery/sorter';
 import {
+	clipboardConsumedByPaste,
 	clipboardMatches,
 	clipboardStateMessage,
 	GalleryClipboard,
@@ -22,6 +23,8 @@ import {
 	getParentFolderPath,
 	getRelativePath,
 	isEqualOrParentUri,
+	itemId,
+	itemUriKey,
 	readPackageJSON,
 	readRecursiveGroups,
 	relativeFolderLabel,
@@ -336,6 +339,69 @@ suite('wzy-777.friendly-explorer: Gallery Test Suite', () => {
 		assert.isFalse(clipboardMatches(undefined, snapshot));
 		const moved = { ...a, uri: vscode.Uri.file('/home/user/elsewhere/a.txt') };
 		assert.isFalse(clipboardMatches({ items: [moved, b], isCut: true }, snapshot));
+	});
+
+	test('clipboardConsumedByPaste(): cleared or failed-subset cuts are consumed', () => {
+		const a = clipboardEntry('a.txt');
+		const b = clipboardEntry('b.txt');
+		const c = clipboardEntry('c.txt');
+		const snapshot: TClipboardState = { items: [a, b], isCut: true };
+		assert.isTrue(clipboardConsumedByPaste(undefined, snapshot));
+		assert.isTrue(clipboardConsumedByPaste({ items: [b], isCut: true }, snapshot));
+		assert.isTrue(clipboardConsumedByPaste({ items: [], isCut: true }, snapshot));
+		assert.isFalse(clipboardConsumedByPaste({ items: [a, b], isCut: true }, snapshot));
+		assert.isFalse(clipboardConsumedByPaste({ items: [a, b], isCut: false }, snapshot));
+		assert.isFalse(clipboardConsumedByPaste({ items: [c], isCut: true }, snapshot));
+		assert.isFalse(clipboardConsumedByPaste({ items: [a, c], isCut: true }, snapshot));
+		assert.isFalse(clipboardConsumedByPaste({ items: [a, b, c], isCut: true }, snapshot));
+		const copy: TClipboardState = { items: [a, b], isCut: false };
+		assert.isFalse(clipboardConsumedByPaste(undefined, copy));
+		assert.isFalse(clipboardConsumedByPaste({ items: [a], isCut: true }, copy));
+	});
+
+	test('GalleryClipboard: the paste guard allows one panel at a time', () => {
+		type Panel = { name: string };
+		const a: Panel = { name: 'a' };
+		const b: Panel = { name: 'b' };
+		const clipboard = new GalleryClipboard<Panel>(true);
+		clipboard.attach(a, () => undefined);
+		clipboard.attach(b, () => undefined);
+
+		assert.isFalse(clipboard.isPasting());
+		assert.isTrue(clipboard.tryBeginPaste(a));
+		assert.isTrue(clipboard.isPasting());
+		assert.isFalse(clipboard.tryBeginPaste(b));
+		clipboard.endPaste(b);
+		assert.isFalse(clipboard.tryBeginPaste(b), 'a non-owner cannot release the guard');
+		clipboard.endPaste(a);
+		assert.isFalse(clipboard.isPasting());
+		assert.isTrue(clipboard.tryBeginPaste(b));
+		clipboard.endPaste(b);
+	});
+
+	test('itemId() and clipboardMatches(): Windows path casing shares one identity', () => {
+		const upper = vscode.Uri.parse('file:///D:/Proj/Photos/A.JPG');
+		const lower = vscode.Uri.parse('file:///d:/proj/photos/a.jpg');
+		const sameOnWindows = process.platform === 'win32';
+		assert.strictEqual(itemId(upper) === itemId(lower), sameOnWindows);
+		assert.strictEqual(itemUriKey(upper) === itemUriKey(lower), sameOnWindows);
+
+		const upperEntry: TClipboardEntry = {
+			id: itemId(upper),
+			kind: 'image',
+			name: 'A.JPG',
+			uri: upper,
+		};
+		const lowerEntry: TClipboardEntry = {
+			id: itemId(lower),
+			kind: 'image',
+			name: 'a.jpg',
+			uri: lower,
+		};
+		assert.strictEqual(
+			clipboardMatches({ items: [lowerEntry], isCut: true }, { items: [upperEntry], isCut: true }),
+			sameOnWindows,
+		);
 	});
 
 	test('GalleryClipboard: shared mode broadcasts and drops with the last panel', () => {

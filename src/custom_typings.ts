@@ -11,7 +11,7 @@ declare module 'custom_typings' {
      * thumbnail or a file-type icon.
      */
     export type TImage = {
-        id: string, // hash256(uri.toString())
+        id: string, // itemId(uri)
         uri: vscode.Uri,
         name: string, // file name, e.g. "image.jpg" or "notes.txt"
         ext: string, // file extension in upper case, e.g. "JPG"
@@ -25,7 +25,7 @@ declare module 'custom_typings' {
     };
 
     export type TSubfolder = {
-        id: string, // hash256(uri.toString())
+        id: string, // itemId(uri)
         uri: vscode.Uri,
         name: string,
         mtime: number,
@@ -45,7 +45,7 @@ declare module 'custom_typings' {
 
     /** A folder section in the recursive (grouped) view. */
     export type TImageGroup = {
-        id: string, // hash256(folderUri.toString())
+        id: string, // itemId(folderUri)
         uri: vscode.Uri,
         path: string,
         name: string,

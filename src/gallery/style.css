@@ -523,7 +523,7 @@ select option {
 }
 
 .folder-group.collapsed .group-grid,
-.folder-group.empty .group-grid {
+.folder-group.is-empty .group-grid {
 	display: none;
 }
 

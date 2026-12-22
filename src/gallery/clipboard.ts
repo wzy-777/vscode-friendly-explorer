@@ -1,4 +1,5 @@
 import * as vscode from 'vscode';
+import { itemUriKey } from '../utils';
 
 export type TClipboardEntry = {
 	id: string,
@@ -48,9 +49,36 @@ export function clipboardMatches(
 ): boolean {
 	if (!current || current.isCut !== snapshot.isCut) { return false; }
 	if (current.items.length !== snapshot.items.length) { return false; }
-	const snapshotUris = new Map(snapshot.items.map(item => [item.id, item.uri.toString()]));
+	const snapshotUris = new Map(snapshot.items.map(item => [item.id, itemUriKey(item.uri)]));
 	return current.items.every(item =>
-		snapshotUris.get(item.id) === item.uri.toString());
+		snapshotUris.get(item.id) === itemUriKey(item.uri));
+}
+
+/** Whether two clipboard entries identify the same source item. */
+function clipboardEntryKey(item: TClipboardEntry) {
+	return `${item.id}\u0000${itemUriKey(item.uri)}`;
+}
+
+/**
+ * Whether `current` shows that an earlier paste already consumed `snapshot`
+ * (cleared it, or reduced it to the items that failed), so another paste that
+ * was waiting for that operation must not run against the stale snapshot.
+ *
+ * A clipboard replaced by an unrelated Cut/Copy is not "consumed": a paste
+ * that waited for a navigation still applies the snapshot the user pressed
+ * Paste on, as documented.
+ */
+export function clipboardConsumedByPaste(
+	current: TClipboardState | undefined,
+	snapshot: TClipboardState,
+): boolean {
+	if (!snapshot.isCut) { return false; }
+	if (!current) { return true; }
+	if (!current.isCut) { return false; }
+	if (clipboardMatches(current, snapshot)) { return false; }
+	if (current.items.length >= snapshot.items.length) { return false; }
+	const snapshotKeys = new Set(snapshot.items.map(clipboardEntryKey));
+	return current.items.every(item => snapshotKeys.has(clipboardEntryKey(item)));
 }
 
 /**
@@ -68,6 +96,12 @@ export class GalleryClipboard<TPanel extends object> {
 		(state: TClipboardState | undefined) => void
 	>();
 	private sharedEnabled: boolean;
+	/**
+	 * Panel currently running a paste. Paste operations are window-wide
+	 * serialized so two tabs can never race renames/copies on the same source
+	 * files or invalidate each other's clipboard cleanup.
+	 */
+	private pasteOwner: TPanel | undefined;
 
 	constructor(sharedEnabled: boolean) {
 		this.sharedEnabled = sharedEnabled;
@@ -122,6 +156,26 @@ export class GalleryClipboard<TPanel extends object> {
 		this.sharedState = undefined;
 		this.localStates.clear();
 		for (const listener of this.listeners.values()) { listener(undefined); }
+	}
+
+	/**
+	 * Enter the window-wide paste guard. Returns false while another paste is
+	 * still running, so the caller can reject the overlapping request.
+	 */
+	tryBeginPaste(panel: TPanel): boolean {
+		if (this.pasteOwner !== undefined) { return false; }
+		this.pasteOwner = panel;
+		return true;
+	}
+
+	/** Release the paste guard; a non-owner cannot release someone else's paste. */
+	endPaste(panel: TPanel) {
+		if (this.pasteOwner === panel) { this.pasteOwner = undefined; }
+	}
+
+	/** Whether any panel currently owns the paste guard. */
+	isPasting() {
+		return this.pasteOwner !== undefined;
 	}
 
 	/** Forget stored clipboard content (extension deactivation). */

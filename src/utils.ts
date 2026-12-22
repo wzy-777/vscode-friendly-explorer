@@ -224,6 +224,22 @@ export function isWindowsFileUri(uri: vscode.Uri) {
 }
 
 /**
+ * Canonical URI text for item identity. Windows drive letters and path casing
+ * are case-insensitive, and VS Code can report the same path with different
+ * casing (workspace root `/D:/...` vs `findFiles` `/d:/...`), so listing IDs
+ * and clipboard matching must use one normalized form.
+ */
+export function itemUriKey(uri: vscode.Uri) {
+	const text = uri.toString();
+	return isWindowsFileUri(uri) ? text.toLowerCase() : text;
+}
+
+/** Stable listing ID for an item URI, shared by every view and tab. */
+export function itemId(uri: vscode.Uri) {
+	return hash256(itemUriKey(uri));
+}
+
+/**
  * Whether a folder listing is a safe substitute for per-item `stat` conflict
  * checks. macOS file systems commonly fold case and normalize Unicode, and
  * virtual file systems have provider-specific semantics, so both keep the
@@ -559,7 +575,7 @@ export async function readFolder(folderUri: vscode.Uri): Promise<TFolder> {
 
 		if (type & vscode.FileType.Directory) {
 			subfolders.push({
-				id: hash256(childUri.toString()),
+				id: itemId(childUri),
 				uri: childUri,
 				name,
 				mtime: 0,
@@ -573,7 +589,7 @@ export async function readFolder(folderUri: vscode.Uri): Promise<TFolder> {
 
 		const ext = getExtension(name);
 		files.push({
-			id: hash256(childUri.toString()),
+			id: itemId(childUri),
 			uri: childUri,
 			name,
 			ext,
@@ -664,7 +680,7 @@ async function collectFolderGroups(
 				if (!known.has(key)) {
 					known.add(key);
 					discovered.push({
-						id: hash256(uri.toString()),
+						id: itemId(uri),
 						uri,
 						path: uri.path,
 						name,
@@ -730,7 +746,7 @@ export async function readRecursiveGroups(
 				fragment: '',
 			});
 			group = {
-				id: hash256(folderUri.toString()),
+				id: itemId(folderUri),
 				uri: folderUri,
 				path: folderUri.path,
 				name: getUriName(folderUri),
@@ -745,7 +761,7 @@ export async function readRecursiveGroups(
 		const name = path.posix.basename(fileUri.path);
 		const ext = getExtension(name);
 		group.images.push({
-			id: hash256(fileUri.toString()),
+			id: itemId(fileUri),
 			uri: fileUri,
 			name,
 			ext,
