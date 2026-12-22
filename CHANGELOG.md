@@ -1,6 +1,6 @@
 # Change Log
 
-## [Unreleased]
+## [1.6.10] - 2026-12-22
 ### Changed
 - Grid/Recursive drag selection no longer turns into a file move by accident: thumbnails now report their rendered dimensions so the `scale-down` letterbox around an image counts as blank card space (plain drag starts a marquee), `Ctrl/Cmd + drag` from anywhere on a card except its name (including the thumbnail or icon) starts toggle marquee selection instead of moving the item, and holding `Shift` disables the card drag for that press so Shift+Click range selection is not lost to pointer jitter.
 
