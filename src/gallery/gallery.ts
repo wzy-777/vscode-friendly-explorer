@@ -17,6 +17,11 @@ import {
 import { prepareLinkedViewer, revealLinkedViewer, showLinkedImage } from '../viewer/viewer';
 import {
 	canGenerateThumbnail,
+	clampThumbnailConcurrency,
+	DEFAULT_GRID_THUMBNAIL_PX,
+	DEFAULT_LIST_THUMBNAIL_PX,
+	DEFAULT_THUMBNAIL_CONCURRENCY,
+	resolveThumbnailSize,
 	ThumbnailStore,
 	TThumbnailBucket,
 } from './thumbnails';
@@ -45,6 +50,17 @@ function readThumbnailConfig() {
 		enabled: config.get<boolean>('thumbnails.enabled', true),
 		maxCacheMB: config.get<number>('thumbnails.maxCacheMB', 200),
 		maxAgeDays: config.get<number>('thumbnails.maxAgeDays', 30),
+		concurrency: clampThumbnailConcurrency(
+			config.get<number>('thumbnails.concurrency', DEFAULT_THUMBNAIL_CONCURRENCY),
+		),
+		gridPx: resolveThumbnailSize(
+			'grid',
+			config.get<number>('thumbnails.gridPx', DEFAULT_GRID_THUMBNAIL_PX),
+		),
+		listPx: resolveThumbnailSize(
+			'list',
+			config.get<number>('thumbnails.listPx', DEFAULT_LIST_THUMBNAIL_PX),
+		),
 	};
 }
 
@@ -68,14 +84,27 @@ function readShareClipboardAcrossTabs() {
 }
 
 export function activate(context: vscode.ExtensionContext) {
-	thumbnailStore = new ThumbnailStore(context);
+	const thumbnailConfig = readThumbnailConfig();
+	thumbnailStore = new ThumbnailStore(context, thumbnailConfig.concurrency, {
+		gridPx: thumbnailConfig.gridPx,
+		listPx: thumbnailConfig.listPx,
+	});
 	panelClipboard.setShared(readShareClipboardAcrossTabs());
 	const clipboardConfig = vscode.workspace.onDidChangeConfiguration(event => {
 		if (event.affectsConfiguration('fexp.clipboard.shareAcrossTabs')) {
 			panelClipboard.setShared(readShareClipboardAcrossTabs());
 		}
 	});
-	const thumbnailConfig = readThumbnailConfig();
+	const thumbnailConfigListener = vscode.workspace.onDidChangeConfiguration(event => {
+		if (event.affectsConfiguration('fexp.thumbnails.concurrency')) {
+			thumbnailStore?.setConcurrency(readThumbnailConfig().concurrency);
+		}
+		if (event.affectsConfiguration('fexp.thumbnails.gridPx')
+			|| event.affectsConfiguration('fexp.thumbnails.listPx')) {
+			const config = readThumbnailConfig();
+			thumbnailStore?.setSizes({ gridPx: config.gridPx, listPx: config.listPx });
+		}
+	});
 	if (thumbnailConfig.enabled) {
 		// Fire-and-forget: never delay activation or a panel on disk cleanup.
 		setTimeout(() => {
@@ -111,7 +140,12 @@ export function activate(context: vscode.ExtensionContext) {
 			vscode.window.showInformationMessage(t('gallery.thumbnails.cleared'));
 		},
 	);
-	disposable = vscode.Disposable.from(command, clearThumbnails, clipboardConfig);
+	disposable = vscode.Disposable.from(
+		command,
+		clearThumbnails,
+		clipboardConfig,
+		thumbnailConfigListener,
+	);
 	context.subscriptions.push(disposable);
 	reporter.sendTelemetryEvent('gallery.activate');
 }
@@ -466,7 +500,9 @@ class GalleryWebview {
 		const startTime = Date.now();
 
 		vscode.commands.executeCommand('setContext', 'ext.viewType', 'fexp.gallery');
-		this.thumbnailsEnabled = readThumbnailConfig().enabled && !!thumbnailStore;
+		const thumbnailConfig = readThumbnailConfig();
+		this.thumbnailsEnabled = thumbnailConfig.enabled && !!thumbnailStore;
+		thumbnailStore?.setSizes({ gridPx: thumbnailConfig.gridPx, listPx: thumbnailConfig.listPx });
 		this.imagePrefetchPx = readImagePrefetchPx();
 		this.fixedResourceRoots = [this.context.extensionUri];
 		if (thumbnailStore) { this.fixedResourceRoots.push(thumbnailStore.rootUri); }
@@ -505,6 +541,12 @@ class GalleryWebview {
 				if (this.htmlProvider) {
 					this.htmlProvider.thumbnailsEnabled = this.thumbnailsEnabled;
 				}
+				changed = true;
+			}
+			if (event.affectsConfiguration('fexp.thumbnails.gridPx')
+				|| event.affectsConfiguration('fexp.thumbnails.listPx')) {
+				const config = readThumbnailConfig();
+				thumbnailStore?.setSizes({ gridPx: config.gridPx, listPx: config.listPx });
 				changed = true;
 			}
 			if (event.affectsConfiguration('fexp.imagePrefetchPx')) {

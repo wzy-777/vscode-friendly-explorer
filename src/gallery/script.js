@@ -336,7 +336,7 @@ function startImageLoad(image) {
 		// What is actually painted (thumbnail or original) tells the marquee
 		// hit test where the scale-down image content sits inside the <img>
 		// box. The tooltip's Dimensions still use naturalSize for originals
-		// only, so a thumbnail never leaks its 448px size.
+		// only, so a thumbnail never leaks its own size.
 		if (image.naturalWidth > 0 && image.naturalHeight > 0) {
 			image.dataset.renderedSize = `${image.naturalWidth} x ${image.naturalHeight}`;
 		}

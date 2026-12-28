@@ -659,7 +659,7 @@ select option {
 .list-thumb {
 	width: 28px;
 	height: 28px;
-	object-fit: cover;
+	object-fit: contain;
 	border-radius: 3px;
 }
 

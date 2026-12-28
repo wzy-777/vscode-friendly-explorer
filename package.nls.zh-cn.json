@@ -17,6 +17,9 @@
 	"config.fexp.thumbnails.enabled.description": "在画廊中生成并缓存小尺寸缩略图，而不是加载全分辨率原图。可显著加快首屏和滚动，尤其在远程/SSH 工作区中。不支持生成的格式（BMP、ICO、SVG、动图 GIF）继续使用原文件。",
 	"config.fexp.thumbnails.maxCacheMB.description": "缩略图缓存占用的磁盘上限。超过后会淘汰较旧的条目。缓存位于扩展的全局存储目录。",
 	"config.fexp.thumbnails.maxAgeDays.description": "移除超过这么多天未使用的缩略图缓存。",
+	"config.fexp.thumbnails.concurrency.description": "同时生成缩略图的最大并行数。多核机器上调高可以让大文件夹的缩略图更快填满；调低可给其他任务留出更多 CPU 和磁盘带宽。允许范围：1–12，默认：4。",
+	"config.fexp.thumbnails.gridPx.description": "网格和递归视图缩略图的像素尺寸：160、192、224、256、288 或 320。数值越大在高分屏上越清晰，越小加载越快。默认：256。",
+	"config.fexp.thumbnails.listPx.description": "列表视图缩略图的像素尺寸：24、32、48 或 64。数值越大在高分屏上越清晰，越小加载越快。默认：48。",
 	"config.fexp.imagePrefetchPx.description": "画廊在视口之外提前多少 CSS 像素开始请求图片。0 表示只加载可见卡片；数值越大预取越早，但会占用更多带宽。",
 	"config.fexp.recursive.showEmptyFolders.description": "在递归视图中显示没有直接文件的文件夹（包括空文件夹），它们会作为 0 个文件的分组出现。默认关闭，只显示包含文件的文件夹。",
 	"config.telemetry.fexp.isTelemetryEnabled.description": "启用/禁用此扩展的遥测。如果任何全局遥测设置（包括 `telemetryLevel`、`isTelemetryEnabled`、`onDidChangeTelemetryEnabled`）拒绝遥测，此设置将被视为 `false`，即此扩展不会发送任何遥测数据。"

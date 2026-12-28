@@ -5,17 +5,65 @@ import * as utils from '../utils';
 
 export type TThumbnailBucket = 'grid' | 'list';
 
-/** Bump when the decoder or output spec changes; old files become unreachable. */
+/** Cache directory layout version. Prefer bumping DECODER_VERSION for render changes. */
 export const THUMBNAIL_SCHEMA_VERSION = 'v1';
-const DECODER_VERSION = 'sharp@0.35.6:r1';
-const THUMBNAIL_PX: Record<TThumbnailBucket, number> = { grid: 448, list: 64 };
+/** Decoder and output-spec revision; part of the cache filename, so changes miss old files. */
+const DECODER_VERSION = 'sharp@0.35.6:r2';
+/** Filesystem-safe token so a decoder upgrade misses old cache files. */
+const DECODER_TOKEN = DECODER_VERSION.replace(/[^A-Za-z0-9._-]/g, '-');
+export const GRID_THUMBNAIL_SIZES = [160, 192, 224, 256, 288, 320] as const;
+export const LIST_THUMBNAIL_SIZES = [24, 32, 48, 64] as const;
+export const DEFAULT_GRID_THUMBNAIL_PX = 256;
+export const DEFAULT_LIST_THUMBNAIL_PX = 48;
 const WEBP_QUALITY = 75;
 const ALPHA_QUALITY = 80;
 const MAX_INPUT_PIXELS = 50_000_000;
 const MAX_SOURCE_BYTES = 64 * 1024 * 1024;
-const GENERATION_CONCURRENCY = 2;
+export const DEFAULT_THUMBNAIL_CONCURRENCY = 4;
+export const MIN_THUMBNAIL_CONCURRENCY = 1;
+export const MAX_THUMBNAIL_CONCURRENCY = 12;
 const MEMORY_CACHE_LIMIT = 2000;
 const TMP_MAX_AGE_MS = 60 * 60 * 1000;
+
+export type TThumbnailSizes = { gridPx: number, listPx: number };
+
+/**
+ * Snap a configured thumbnail size to the allowed tiers for its bucket.
+ * Invalid values fall back to the default; arbitrary numbers snap to the
+ * closest allowed tier (ties prefer the smaller tier).
+ */
+export function resolveThumbnailSize(bucket: TThumbnailBucket, value: unknown) {
+	const allowed: readonly number[] = bucket === 'list'
+		? LIST_THUMBNAIL_SIZES
+		: GRID_THUMBNAIL_SIZES;
+	const fallback = bucket === 'list'
+		? DEFAULT_LIST_THUMBNAIL_PX
+		: DEFAULT_GRID_THUMBNAIL_PX;
+	if (typeof value !== 'number' || !Number.isFinite(value)) {
+		return fallback;
+	}
+	let best = fallback;
+	let bestDiff = Infinity;
+	for (const option of allowed) {
+		const diff = Math.abs(option - value);
+		if (diff < bestDiff) {
+			best = option;
+			bestDiff = diff;
+		}
+	}
+	return best;
+}
+
+/** Clamp the `fexp.thumbnails.concurrency` setting to a usable worker count. */
+export function clampThumbnailConcurrency(value: unknown) {
+	if (typeof value !== 'number' || !Number.isFinite(value)) {
+		return DEFAULT_THUMBNAIL_CONCURRENCY;
+	}
+	return Math.min(
+		MAX_THUMBNAIL_CONCURRENCY,
+		Math.max(MIN_THUMBNAIL_CONCURRENCY, Math.floor(value)),
+	);
+}
 
 /**
  * Formats sharp can decode here. SVG is deliberately excluded (rasterizing
@@ -85,7 +133,7 @@ function loadSharp(): TSharpFactory | undefined {
 	return sharpModule ?? undefined;
 }
 
-async function renderThumbnail(uri: vscode.Uri, bucket: TThumbnailBucket) {
+async function renderThumbnail(uri: vscode.Uri, px: number) {
 	const sharp = loadSharp();
 	if (!sharp) { return undefined; }
 	const input = uri.scheme === 'file'
@@ -100,10 +148,14 @@ async function renderThumbnail(uri: vscode.Uri, bucket: TThumbnailBucket) {
 	// Keep animated WebP/GIF playing: a static first-frame thumbnail would
 	// silently change what the gallery shows.
 	if (meta.pages !== undefined && meta.pages > 1) { return undefined; }
-	const px = THUMBNAIL_PX[bucket];
-	const resized = bucket === 'list'
-		? image.rotate().resize({ width: px, height: px, fit: 'cover', position: 'center' })
-		: image.rotate().resize({ width: px, height: px, fit: 'inside', withoutEnlargement: true });
+	// Keep the complete image in both buckets: scale proportionally inside the
+	// box (no center crop) and never enlarge sources smaller than the box.
+	const resized = image.rotate().resize({
+		width: px,
+		height: px,
+		fit: 'inside',
+		withoutEnlargement: true,
+	});
 	return resized.webp({ quality: WEBP_QUALITY, alphaQuality: ALPHA_QUALITY }).toBuffer();
 }
 
@@ -117,26 +169,63 @@ type TCacheEntry = {
 
 export class ThumbnailStore {
 	private readonly rootPath: string;
-	/** id:bucket -> cached file URI (bounded; the disk file is authoritative). */
+	/** id:bucket:px -> cached file URI (bounded; the disk file is authoritative). */
 	private readonly memory = new Map<string, vscode.Uri>();
-	/** id:bucket -> in-flight generation. */
+	/** id:bucket:px -> in-flight generation. */
 	private readonly inflight = new Map<string, Promise<vscode.Uri | undefined>>();
-	/** id:bucket -> cancellation flag for the in-flight generation. */
+	/** id:bucket:px -> cancellation flag for the in-flight generation. */
 	private readonly buildTokens = new Map<string, { cancelled: boolean }>();
-	/** id:bucket -> cancelled decode a replacement must wait for before writing. */
+	/** id:bucket:px -> cancelled decode a replacement must wait for before writing. */
 	private readonly retired = new Map<string, Promise<vscode.Uri | undefined>>();
 	private active = 0;
+	private concurrency: number;
+	private sizes: TThumbnailSizes;
 	private readonly waiters: Array<() => void> = [];
 	private tmpCounter = 0;
 	/** Bumped by clear()/invalidate() so in-flight writes can be abandoned. */
 	private generation = 0;
 
-	constructor(context: vscode.ExtensionContext) {
+	constructor(
+		context: vscode.ExtensionContext,
+		concurrency = DEFAULT_THUMBNAIL_CONCURRENCY,
+		sizes: Partial<TThumbnailSizes> = {},
+	) {
 		this.rootPath = vscode.Uri.joinPath(
 			context.globalStorageUri,
 			'thumbnails',
 			THUMBNAIL_SCHEMA_VERSION,
 		).fsPath;
+		this.concurrency = clampThumbnailConcurrency(concurrency);
+		this.sizes = {
+			gridPx: resolveThumbnailSize('grid', sizes.gridPx ?? DEFAULT_GRID_THUMBNAIL_PX),
+			listPx: resolveThumbnailSize('list', sizes.listPx ?? DEFAULT_LIST_THUMBNAIL_PX),
+		};
+	}
+
+	/** Apply a new `fexp.thumbnails.concurrency` value, draining queued work when raised. */
+	setConcurrency(concurrency: number) {
+		const next = clampThumbnailConcurrency(concurrency);
+		if (next === this.concurrency) { return; }
+		this.concurrency = next;
+		this.pumpWaiters();
+	}
+
+	/** Apply new `fexp.thumbnails.gridPx` / `listPx` values. Old-size cache entries stay keyed by px. */
+	setSizes(sizes: Partial<TThumbnailSizes>) {
+		const next: TThumbnailSizes = {
+			gridPx: sizes.gridPx === undefined
+				? this.sizes.gridPx
+				: resolveThumbnailSize('grid', sizes.gridPx),
+			listPx: sizes.listPx === undefined
+				? this.sizes.listPx
+				: resolveThumbnailSize('list', sizes.listPx),
+		};
+		if (next.gridPx === this.sizes.gridPx && next.listPx === this.sizes.listPx) { return; }
+		this.sizes = next;
+	}
+
+	private pxFor(bucket: TThumbnailBucket) {
+		return bucket === 'list' ? this.sizes.listPx : this.sizes.gridPx;
 	}
 
 	/** Cache root; the gallery must keep it in localResourceRoots. */
@@ -151,14 +240,15 @@ export class ThumbnailStore {
 	): Promise<vscode.Uri | undefined> {
 		if (sourceSize > MAX_SOURCE_BYTES) { return undefined; }
 		const id = thumbnailId(uri);
-		const memKey = `${id}:${bucket}`;
+		const px = this.pxFor(bucket);
+		const memKey = `${id}:${bucket}:${px}`;
 		const cached = this.memory.get(memKey);
 		if (cached && await fileExists(cached.fsPath)) { return cached; }
 		const pending = this.inflight.get(memKey);
 		if (pending) { return pending; }
 		const token = { cancelled: false };
 		const previous = this.retired.get(memKey);
-		const run = () => this.runLimited(() => this.build(uri, id, bucket, memKey, token));
+		const run = () => this.runLimited(() => this.build(uri, id, bucket, px, memKey, token));
 		const start = previous
 			? previous.catch(() => undefined).then(() => {
 				if (this.retired.get(memKey) === previous) {
@@ -186,11 +276,10 @@ export class ThumbnailStore {
 				this.active++;
 				task().then(resolve, reject).finally(() => {
 					this.active--;
-					const next = this.waiters.shift();
-					if (next) { next(); }
+					this.pumpWaiters();
 				});
 			};
-			if (this.active < GENERATION_CONCURRENCY) {
+			if (this.active < this.concurrency) {
 				run();
 			} else {
 				this.waiters.push(run);
@@ -198,15 +287,23 @@ export class ThumbnailStore {
 		});
 	}
 
+	private pumpWaiters() {
+		while (this.active < this.concurrency && this.waiters.length > 0) {
+			const next = this.waiters.shift();
+			if (!next) { return; }
+			next();
+		}
+	}
+
 	private async build(
 		uri: vscode.Uri,
 		id: string,
 		bucket: TThumbnailBucket,
+		px: number,
 		memKey: string,
 		token: { cancelled: boolean },
 	): Promise<vscode.Uri | undefined> {
 		const directory = path.join(this.rootPath, id.slice(0, 2), id);
-		const target = path.join(directory, `${bucket}.webp`);
 		const generation = this.generation;
 		if (token.cancelled) { return undefined; }
 		try {
@@ -214,8 +311,22 @@ export class ThumbnailStore {
 			// byte cap here before the decoder reads it.
 			const source = await vscode.workspace.fs.stat(uri);
 			if (source.size > MAX_SOURCE_BYTES) { return undefined; }
+			// The cache filename embeds the output size, source mtime/size and
+			// decoder version, so a cache hit can only belong to the exact source
+			// version and settings we just statted. Unknown (zero/non-finite)
+			// mtimes are never reused.
+			const target = path.join(directory, thumbnailFileName(bucket, px, source));
+			const cached = await statFile(target);
+			if (isReliableMtime(source.mtime)
+				&& cached && cached.size > 0
+				&& await touchFile(target)) {
+				if (generation !== this.generation || token.cancelled) { return undefined; }
+				const cachedUri = vscode.Uri.file(target);
+				this.remember(memKey, cachedUri);
+				return cachedUri;
+			}
 			await fs.promises.mkdir(directory, { recursive: true });
-			const buffer = await renderThumbnail(uri, bucket);
+			const buffer = await renderThumbnail(uri, px);
 			if (!buffer || buffer.length === 0) { return undefined; }
 			// The source changed (or the cache was cleared) while decoding;
 			// do not resurrect a stale file.
@@ -272,17 +383,21 @@ export class ThumbnailStore {
 	/** Drop every cached size of a source that changed or was deleted. */
 	async invalidate(uri: vscode.Uri) {
 		const id = thumbnailId(uri);
-		for (const bucket of ['grid', 'list'] as TThumbnailBucket[]) {
-			const key = `${id}:${bucket}`;
-			this.memory.delete(key);
-			// Do not hand a new request the result of a decode that started
-			// before this source changed.
-			const pending = this.inflight.get(key);
-			if (pending) { this.retire(key, pending); }
-			const token = this.buildTokens.get(key);
-			if (token) { token.cancelled = true; }
-			this.buildTokens.delete(key);
+		const prefix = `${id}:`;
+		for (const key of [...this.memory.keys()]) {
+			if (key.startsWith(prefix)) { this.memory.delete(key); }
+		}
+		// Do not hand a new request the result of a decode that started
+		// before this source changed.
+		for (const [key, pending] of [...this.inflight]) {
+			if (!key.startsWith(prefix)) { continue; }
+			this.retire(key, pending);
 			this.inflight.delete(key);
+		}
+		for (const [key, token] of [...this.buildTokens]) {
+			if (!key.startsWith(prefix)) { continue; }
+			token.cancelled = true;
+			this.buildTokens.delete(key);
 		}
 		const directory = path.join(this.rootPath, id.slice(0, 2), id);
 		await fs.promises.rm(directory, { recursive: true, force: true }).catch(() => undefined);
@@ -328,13 +443,43 @@ export class ThumbnailStore {
 	}
 }
 
-async function fileExists(filePath: string) {
+function isReliableMtime(mtime: number) {
+	return Number.isFinite(mtime) && mtime > 0;
+}
+
+/** Cache file name: bucket + output size + decoder version + exact source mtime/size. */
+function thumbnailFileName(
+	bucket: TThumbnailBucket,
+	px: number,
+	source: { mtime: number, size: number },
+) {
+	const mtime = Number.isFinite(source.mtime) ? source.mtime : 0;
+	const size = Number.isFinite(source.size) ? source.size : 0;
+	return `${bucket}-${px}.${DECODER_TOKEN}.m${mtime}s${size}.webp`;
+}
+
+/** Refresh mtime so cleanup() treats a cache hit as recently used. */
+async function touchFile(filePath: string) {
 	try {
-		const stat = await fs.promises.stat(filePath);
-		return stat.isFile();
+		const now = new Date();
+		await fs.promises.utimes(filePath, now, now);
+		return true;
 	} catch {
 		return false;
 	}
+}
+
+async function statFile(filePath: string) {
+	try {
+		const stat = await fs.promises.stat(filePath);
+		return stat.isFile() ? stat : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+async function fileExists(filePath: string) {
+	return (await statFile(filePath)) !== undefined;
 }
 
 async function removeFile(filePath: string) {

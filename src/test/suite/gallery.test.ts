@@ -15,8 +15,16 @@ import {
 } from '../../gallery/clipboard';
 import {
 	canGenerateThumbnail,
+	clampThumbnailConcurrency,
+	DEFAULT_GRID_THUMBNAIL_PX,
+	DEFAULT_LIST_THUMBNAIL_PX,
+	DEFAULT_THUMBNAIL_CONCURRENCY,
+	GRID_THUMBNAIL_SIZES,
+	LIST_THUMBNAIL_SIZES,
+	resolveThumbnailSize,
 	thumbnailBucket,
 	thumbnailId,
+	ThumbnailStore,
 } from '../../gallery/thumbnails';
 import {
 	getAbsolutePath,
@@ -581,5 +589,180 @@ suite('Thumbnails', () => {
 		}
 		const other = vscode.Uri.file('C:\\Photos\\B.png');
 		assert.notStrictEqual(thumbnailId(upper), thumbnailId(other));
+	});
+
+	test('clampThumbnailConcurrency(): default 4, allowed range 1-12', () => {
+		assert.strictEqual(DEFAULT_THUMBNAIL_CONCURRENCY, 4);
+		assert.strictEqual(clampThumbnailConcurrency(4), 4);
+		assert.strictEqual(clampThumbnailConcurrency(0), 1);
+		assert.strictEqual(clampThumbnailConcurrency(-5), 1);
+		assert.strictEqual(clampThumbnailConcurrency(1), 1);
+		assert.strictEqual(clampThumbnailConcurrency(12), 12);
+		assert.strictEqual(clampThumbnailConcurrency(13), 12);
+		assert.strictEqual(clampThumbnailConcurrency(999), 12);
+		assert.strictEqual(clampThumbnailConcurrency(6.9), 6);
+		assert.strictEqual(clampThumbnailConcurrency(undefined), 4);
+		assert.strictEqual(clampThumbnailConcurrency(NaN), 4);
+		assert.strictEqual(clampThumbnailConcurrency('8'), 4);
+	});
+
+	test('resolveThumbnailSize(): snaps to the allowed grid/list tiers', () => {
+		assert.deepStrictEqual([...GRID_THUMBNAIL_SIZES], [160, 192, 224, 256, 288, 320]);
+		assert.deepStrictEqual([...LIST_THUMBNAIL_SIZES], [24, 32, 48, 64]);
+		assert.strictEqual(DEFAULT_GRID_THUMBNAIL_PX, 256);
+		assert.strictEqual(DEFAULT_LIST_THUMBNAIL_PX, 48);
+		for (const px of GRID_THUMBNAIL_SIZES) {
+			assert.strictEqual(resolveThumbnailSize('grid', px), px);
+		}
+		for (const px of LIST_THUMBNAIL_SIZES) {
+			assert.strictEqual(resolveThumbnailSize('list', px), px);
+		}
+		assert.strictEqual(resolveThumbnailSize('grid', 1000), 320);
+		assert.strictEqual(resolveThumbnailSize('grid', 1), 160);
+		assert.strictEqual(resolveThumbnailSize('grid', 300), 288);
+		assert.strictEqual(resolveThumbnailSize('grid', 240), 224);
+		assert.strictEqual(resolveThumbnailSize('grid', undefined), 256);
+		assert.strictEqual(resolveThumbnailSize('grid', NaN), 256);
+		assert.strictEqual(resolveThumbnailSize('grid', '256'), 256);
+		assert.strictEqual(resolveThumbnailSize('list', 100), 64);
+		assert.strictEqual(resolveThumbnailSize('list', 20), 24);
+		assert.strictEqual(resolveThumbnailSize('list', 40), 32);
+	});
+
+	test('ThumbnailStore: uses configured sizes and switches with setSizes', async () => {
+		type TSharpTest = {
+			(input: object | Buffer): {
+				png(): { toFile(path: string): Promise<unknown> },
+				metadata(): Promise<{ width?: number, height?: number }>,
+			},
+		};
+		const sharp = require('sharp') as TSharpTest;
+		const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'fexp-thumb-size-'));
+		try {
+			const storage = path.join(dir, 'storage');
+			const sourcePath = path.join(dir, 'source.png');
+			await sharp({
+				create: {
+					width: 512,
+					height: 256,
+					channels: 3,
+					background: { r: 40, g: 120, b: 200 },
+				},
+			}).png().toFile(sourcePath);
+			const context = {
+				globalStorageUri: vscode.Uri.file(storage),
+			} as unknown as vscode.ExtensionContext;
+			const sourceUri = vscode.Uri.file(sourcePath);
+			const store = new ThumbnailStore(context, DEFAULT_THUMBNAIL_CONCURRENCY, {
+				gridPx: 288,
+				listPx: 32,
+			});
+
+			const grid = await store.getOrCreate(sourceUri, 1000, 'grid');
+			assert.ok(grid);
+			assert.ok(path.basename(grid!.fsPath).startsWith('grid-288.'));
+			const gridMeta = await sharp(await fs.readFile(grid!.fsPath)).metadata();
+			assert.strictEqual(gridMeta.width, 288);
+			assert.strictEqual(gridMeta.height, 144);
+
+			const list = await store.getOrCreate(sourceUri, 1000, 'list');
+			assert.ok(list);
+			assert.ok(path.basename(list!.fsPath).startsWith('list-32.'));
+			const listMeta = await sharp(await fs.readFile(list!.fsPath)).metadata();
+			assert.strictEqual(listMeta.width, 32);
+			assert.strictEqual(listMeta.height, 16);
+
+			store.setSizes({ gridPx: 160 });
+			const smaller = await store.getOrCreate(sourceUri, 1000, 'grid');
+			assert.ok(smaller);
+			assert.ok(path.basename(smaller!.fsPath).startsWith('grid-160.'));
+			assert.notStrictEqual(smaller!.fsPath, grid!.fsPath);
+			const smallerMeta = await sharp(await fs.readFile(smaller!.fsPath)).metadata();
+			assert.strictEqual(smallerMeta.width, 160);
+			assert.strictEqual(smallerMeta.height, 80);
+
+			// A partial update keeps the other bucket's configured size.
+			const listAgain = await store.getOrCreate(sourceUri, 1000, 'list');
+			assert.strictEqual(listAgain?.fsPath, list?.fsPath);
+		} finally {
+			await fs.rm(dir, { recursive: true, force: true });
+		}
+	});
+
+	test('ThumbnailStore: reuses cache only for the matching source fingerprint', async () => {
+		// Avoid sharp's type declarations (they require a newer @types/node).
+		type TSharpTest = {
+			(input: object | Buffer): {
+				png(): { toFile(path: string): Promise<unknown> },
+				metadata(): Promise<{ width?: number, height?: number }>,
+			},
+		};
+		const sharp = require('sharp') as TSharpTest;
+		const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'fexp-thumb-'));
+		try {
+			const storage = path.join(dir, 'storage');
+			const sourcePath = path.join(dir, 'source.png');
+			await sharp({
+				create: {
+					width: 512,
+					height: 256,
+					channels: 3,
+					background: { r: 200, g: 60, b: 60 },
+				},
+			}).png().toFile(sourcePath);
+			const context = {
+				globalStorageUri: vscode.Uri.file(storage),
+			} as unknown as vscode.ExtensionContext;
+			const sourceUri = vscode.Uri.file(sourcePath);
+			const oldSource = new Date('2000-01-01T00:00:00Z');
+			const olderSource = new Date('1999-01-01T00:00:00Z');
+			const agedThumb = new Date('2010-01-01T00:00:00Z');
+			await fs.utimes(sourcePath, oldSource, oldSource);
+
+			const created = await new ThumbnailStore(context).getOrCreate(sourceUri, 1000, 'grid');
+			assert.ok(created);
+			assert.ok(path.basename(created!.fsPath).startsWith('grid-256.'));
+			const meta = await sharp(await fs.readFile(created!.fsPath)).metadata();
+			assert.strictEqual(meta.width, 256);
+			assert.strictEqual(meta.height, 128);
+			const list = await new ThumbnailStore(context).getOrCreate(sourceUri, 1000, 'list');
+			assert.ok(list);
+			assert.ok(path.basename(list!.fsPath).startsWith('list-48.'));
+			const listMeta = await sharp(await fs.readFile(list!.fsPath)).metadata();
+			assert.strictEqual(listMeta.width, 48);
+			assert.strictEqual(listMeta.height, 24);
+			// Replace the cached bytes with a marker so regeneration is observable.
+			const marker = Buffer.from('cached-marker');
+			await fs.writeFile(created!.fsPath, marker);
+			await fs.utimes(created!.fsPath, agedThumb, agedThumb);
+
+			// Same source mtime/size: reuse the file and refresh its last-use mtime.
+			const reused = await new ThumbnailStore(context).getOrCreate(sourceUri, 1000, 'grid');
+			assert.strictEqual(reused?.fsPath, created?.fsPath);
+			assert.deepStrictEqual(await fs.readFile(reused!.fsPath), marker);
+			assert.ok(
+				(await fs.stat(reused!.fsPath)).mtimeMs > agedThumb.getTime() + 1000,
+				'cache reuse did not refresh the last-use mtime',
+			);
+
+			// Replacing the source with an older mtime must miss the cache: the
+			// source fingerprint, not the local cache mtime, identifies the version.
+			await fs.utimes(sourcePath, olderSource, olderSource);
+			const replaced = await new ThumbnailStore(context).getOrCreate(sourceUri, 1000, 'grid');
+			assert.ok(replaced);
+			assert.notStrictEqual(replaced!.fsPath, created!.fsPath);
+			assert.notDeepEqual(await fs.readFile(replaced!.fsPath), marker);
+
+			// mtime 0 (unknown timestamp) is never reused across instances.
+			await fs.utimes(sourcePath, new Date(0), new Date(0));
+			const zeroFirst = await new ThumbnailStore(context).getOrCreate(sourceUri, 1000, 'grid');
+			assert.ok(zeroFirst);
+			await fs.writeFile(zeroFirst!.fsPath, marker);
+			const zeroSecond = await new ThumbnailStore(context).getOrCreate(sourceUri, 1000, 'grid');
+			assert.ok(zeroSecond);
+			assert.notDeepEqual(await fs.readFile(zeroSecond!.fsPath), marker);
+		} finally {
+			await fs.rm(dir, { recursive: true, force: true });
+		}
 	});
 });

@@ -129,6 +129,25 @@
 					"maximum": 365,
 					"markdownDescription": "%config.fexp.thumbnails.maxAgeDays.description%"
 				},
+				"fexp.thumbnails.concurrency": {
+					"type": "number",
+					"default": 4,
+					"minimum": 1,
+					"maximum": 12,
+					"markdownDescription": "%config.fexp.thumbnails.concurrency.description%"
+				},
+				"fexp.thumbnails.gridPx": {
+					"type": "number",
+					"default": 256,
+					"enum": [160, 192, 224, 256, 288, 320],
+					"markdownDescription": "%config.fexp.thumbnails.gridPx.description%"
+				},
+				"fexp.thumbnails.listPx": {
+					"type": "number",
+					"default": 48,
+					"enum": [24, 32, 48, 64],
+					"markdownDescription": "%config.fexp.thumbnails.listPx.description%"
+				},
 				"fexp.imagePrefetchPx": {
 					"type": "number",
 					"default": 100,
