@@ -1,5 +1,21 @@
 # Change Log
 
+## [1.6.12] - 2026-12-28
+### Added
+- Thumbnail size settings: `fexp.thumbnails.gridPx` for Grid and Recursive views (default `256`; options `160`, `192`, `224`, `256`, `288`, `320`) and `fexp.thumbnails.listPx` for List view (default `48`; options `24`, `32`, `48`, `64`). Changing either setting refreshes open gallery tabs immediately.
+- `fexp.thumbnails.concurrency` setting (default `4`, range `1–12`) controls how many thumbnails are generated in parallel.
+
+### Changed
+- Grid and Recursive thumbnails now default to **256px** (down from 448px), and List thumbnails to **48px** (down from 64px), cutting thumbnail bytes, decode work and cache usage substantially.
+- List thumbnails now keep the complete image aspect ratio instead of center-cropping to a square; the list cell displays them with `object-fit: contain`.
+
+### Performance
+- Thumbnails cached on disk are reused across sessions instead of being regenerated every time the extension starts. Cache filenames embed the output size, decoder/output-spec revision and the source's exact mtime and size, so a modified or replaced source always gets a fresh thumbnail. Reused entries refresh their last-used time for age/size cleanup.
+- Thumbnail generation defaults to 4 parallel workers (configurable), roughly halving cold generation time on multi-core machines compared with the previous fixed 2.
+
+### Fixed
+- Cached thumbnails can no longer be served stale after a source is replaced by a file with an older timestamp, or when a file system reports mtime 0.
+
 ## [1.6.11] - 2026-12-28
 ### Added
 - Toolbar **Regenerate thumbnails** button (right of the Recursive view button, shown when thumbnails are enabled). Clicking it clears the thumbnail cache and rescans every open gallery so visible images rebuild fresh thumbnails — useful when an image was edited or replaced outside VS Code and the old thumbnail is still shown.
