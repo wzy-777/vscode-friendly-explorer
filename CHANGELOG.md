@@ -1,6 +1,6 @@
 # Change Log
 
-## [Unreleased]
+## [1.6.11] - 2026-12-28
 ### Added
 - Toolbar **Regenerate thumbnails** button (right of the Recursive view button, shown when thumbnails are enabled). Clicking it clears the thumbnail cache and rescans every open gallery so visible images rebuild fresh thumbnails — useful when an image was edited or replaced outside VS Code and the old thumbnail is still shown.
 
