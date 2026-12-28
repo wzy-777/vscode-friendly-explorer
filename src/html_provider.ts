@@ -118,6 +118,7 @@ export default class HTMLProvider {
 			"grid": asWebviewUri("assets", "grid.svg"),
 			"list": asWebviewUri("assets", "list.svg"),
 			"tree": asWebviewUri("assets", "tree.svg"),
+			"regenerateThumbnails": asWebviewUri("assets", "regenerate-thumbnails.svg"),
 			"expandAll": asWebviewUri("assets", "expand-all.svg"),
 			"collapseAll": asWebviewUri("assets", "collapse-all.svg"),
 			"chevronRight": asWebviewUri("assets", "chevron-right.svg"),
@@ -230,6 +231,9 @@ export default class HTMLProvider {
 					<img src="${icon("tree")}" alt="${label('html.toolbar.viewRecursiveAlt')}" />
 				</button>
 			</div>
+			<button class="toolbar-button codicon regenerate-thumbnails-button" title="${label('html.toolbar.regenerateThumbnailsTitle')}" hidden>
+				<img src="${icon("regenerateThumbnails")}" alt="${label('html.toolbar.regenerateThumbnailsAlt')}" />
+			</button>
 			<div class="sort-options">
 				<span>${label('html.toolbar.sortBy')}</span>
 				<select id="dropdown-sort" class="dropdown">

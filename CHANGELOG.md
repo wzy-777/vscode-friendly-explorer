@@ -1,5 +1,12 @@
 # Change Log
 
+## [Unreleased]
+### Added
+- Toolbar **Regenerate thumbnails** button (right of the Recursive view button, shown when thumbnails are enabled). Clicking it clears the thumbnail cache and rescans every open gallery so visible images rebuild fresh thumbnails — useful when an image was edited or replaced outside VS Code and the old thumbnail is still shown.
+
+### Fixed
+- A thumbnail decode that was already running when its source changed or the cache was cleared can no longer write the stale result back to disk, and a request arriving right after a cache clear no longer joins the cancelled decode (which made those images fall back to the original).
+
 ## [1.6.10] - 2026-12-22
 ### Changed
 - Grid/Recursive drag selection no longer turns into a file move by accident: thumbnails now report their rendered dimensions so the `scale-down` letterbox around an image counts as blank card space (plain drag starts a marquee), `Ctrl/Cmd + drag` from anywhere on a card except its name (including the thumbnail or icon) starts toggle marquee selection instead of moving the item, and holding `Shift` disables the card drag for that press so Shift+Click range selection is not lost to pointer jitter.

@@ -106,6 +106,8 @@ let gPathRequestId = 0;
 let gPathOriginal = "";
 let gScanLoading = false;
 let gOperationBusy = false;
+/** A regenerate-thumbnails request is in flight until regenerateDone arrives. */
+let gRegeneratingThumbnails = false;
 /** A keyboard paste is waiting for/executing against the extension. */
 let gPastePending = false;
 let gContextMenuElement = null;
@@ -470,6 +472,9 @@ function initMessageListeners() {
 				gPastePending = false;
 				DOMManager.endOperation();
 				break;
+			case "POST.gallery.regenerateDone":
+				DOMManager.finishRegeneratingThumbnails();
+				break;
 			case "POST.gallery.responseItems":
 				DOMManager.applyItems(message);
 				break;
@@ -580,7 +585,8 @@ class DOMManager {
 	static renderLoading() {
 		const status = document.querySelector(".toolbar .loading-status");
 		if (!status) { return; }
-		status.hidden = !(gScanLoading || gOperationBusy || gPastePending || gPathPending);
+		status.hidden = !(gScanLoading || gOperationBusy || gPastePending
+			|| gPathPending || gRegeneratingThumbnails);
 	}
 
 	static setLoading(loading) {
@@ -1966,6 +1972,7 @@ class DOMManager {
 		document.querySelector(".toolbar .view-recursive").classList.toggle("active", gViewMode === "recursive");
 		document.querySelector(".toolbar .expand-all").hidden = gViewMode !== "recursive";
 		document.querySelector(".toolbar .collapse-all").hidden = gViewMode !== "recursive";
+		DOMManager.updateRegenerateThumbnailsButton();
 
 		const contentElement = document.querySelector(".gallery-content");
 		contentElement.classList.toggle("grid-view", gViewMode === "grid");
@@ -1986,6 +1993,31 @@ class DOMManager {
 
 		DOMManager.updateSearchCount();
 		DOMManager.updateSelectionUI();
+	}
+
+	/** Show the regenerate-thumbnails action only when thumbnails can be generated. */
+	static updateRegenerateThumbnailsButton() {
+		const button = document.querySelector(".toolbar .regenerate-thumbnails-button");
+		if (!button) { return; }
+		const enabled = !!(gView && gView.thumbnails && gView.thumbnails.enabled);
+		button.hidden = !enabled;
+		// Keep the button focusable while busy so keyboard focus is not dropped;
+		// the click handler ignores requests while regeneration is in progress.
+		button.classList.toggle("busy", enabled && gRegeneratingThumbnails);
+		if (gRegeneratingThumbnails) {
+			button.setAttribute("aria-busy", "true");
+			button.setAttribute("aria-disabled", "true");
+		} else {
+			button.setAttribute("aria-busy", "false");
+			button.removeAttribute("aria-disabled");
+		}
+	}
+
+	/** The extension finished clearing and refreshing every gallery. */
+	static finishRegeneratingThumbnails() {
+		gRegeneratingThumbnails = false;
+		DOMManager.updateRegenerateThumbnailsButton();
+		DOMManager.renderLoading();
 	}
 }
 
@@ -2047,6 +2079,9 @@ class EventListener {
 		);
 		document.querySelector(".toolbar .collapse-all").addEventListener(
 			"click", () => EventListener.setAllGroupsCollapsed(true)
+		);
+		document.querySelector(".toolbar .regenerate-thumbnails-button").addEventListener(
+			"click", EventListener.regenerateThumbnails
 		);
 		document.querySelector(".toolbar .dropdown").addEventListener(
 			"change", EventListener.onDropdownChange
@@ -2960,6 +2995,15 @@ class EventListener {
 			command: "POST.gallery.setViewMode",
 			viewMode,
 		});
+	}
+
+	static regenerateThumbnails() {
+		if (gRegeneratingThumbnails) { return; }
+		if (!gView || !gView.thumbnails || !gView.thumbnails.enabled) { return; }
+		gRegeneratingThumbnails = true;
+		DOMManager.updateRegenerateThumbnailsButton();
+		DOMManager.setLoading(true);
+		vscode.postMessage({ command: "POST.gallery.regenerateThumbnails" });
 	}
 
 	/* ------------------------------ context menu ------------------------------ */

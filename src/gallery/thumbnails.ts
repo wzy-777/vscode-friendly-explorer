@@ -121,6 +121,10 @@ export class ThumbnailStore {
 	private readonly memory = new Map<string, vscode.Uri>();
 	/** id:bucket -> in-flight generation. */
 	private readonly inflight = new Map<string, Promise<vscode.Uri | undefined>>();
+	/** id:bucket -> cancellation flag for the in-flight generation. */
+	private readonly buildTokens = new Map<string, { cancelled: boolean }>();
+	/** id:bucket -> cancelled decode a replacement must wait for before writing. */
+	private readonly retired = new Map<string, Promise<vscode.Uri | undefined>>();
 	private active = 0;
 	private readonly waiters: Array<() => void> = [];
 	private tmpCounter = 0;
@@ -152,15 +156,27 @@ export class ThumbnailStore {
 		if (cached && await fileExists(cached.fsPath)) { return cached; }
 		const pending = this.inflight.get(memKey);
 		if (pending) { return pending; }
-		const promise = this.runLimited(() => this.build(uri, id, bucket, memKey))
-			.finally(() => {
-				// invalidate() may have replaced this entry with a fresh request;
-				// only clear the map slot if it still belongs to this work.
-				if (this.inflight.get(memKey) === promise) {
-					this.inflight.delete(memKey);
+		const token = { cancelled: false };
+		const previous = this.retired.get(memKey);
+		const run = () => this.runLimited(() => this.build(uri, id, bucket, memKey, token));
+		const start = previous
+			? previous.catch(() => undefined).then(() => {
+				if (this.retired.get(memKey) === previous) {
+					this.retired.delete(memKey);
 				}
-			});
+				return run();
+			})
+			: run();
+		const promise = start.finally(() => {
+			// invalidate() may have replaced this entry with a fresh request;
+			// only clear the map slot if it still belongs to this work.
+			if (this.inflight.get(memKey) === promise) {
+				this.inflight.delete(memKey);
+				this.buildTokens.delete(memKey);
+			}
+		});
 		this.inflight.set(memKey, promise);
+		this.buildTokens.set(memKey, token);
 		return promise;
 	}
 
@@ -187,10 +203,12 @@ export class ThumbnailStore {
 		id: string,
 		bucket: TThumbnailBucket,
 		memKey: string,
+		token: { cancelled: boolean },
 	): Promise<vscode.Uri | undefined> {
 		const directory = path.join(this.rootPath, id.slice(0, 2), id);
 		const target = path.join(directory, `${bucket}.webp`);
 		const generation = this.generation;
+		if (token.cancelled) { return undefined; }
 		try {
 			// The listing may not have statted this file yet, so re-check the
 			// byte cap here before the decoder reads it.
@@ -201,10 +219,16 @@ export class ThumbnailStore {
 			if (!buffer || buffer.length === 0) { return undefined; }
 			// The source changed (or the cache was cleared) while decoding;
 			// do not resurrect a stale file.
-			if (generation !== this.generation) { return undefined; }
+			if (generation !== this.generation || token.cancelled) { return undefined; }
 			const temporary = `${target}.${process.pid}.${this.tmpCounter++}.tmp`;
 			await fs.promises.writeFile(temporary, buffer);
 			await fs.promises.rename(temporary, target);
+			// An invalidate() can land between the check above and the rename;
+			// remove the just-written file instead of serving it as fresh.
+			if (generation !== this.generation || token.cancelled) {
+				await fs.promises.rm(target, { force: true }).catch(() => undefined);
+				return undefined;
+			}
 			const fileUri = vscode.Uri.file(target);
 			this.remember(memKey, fileUri);
 			return fileUri;
@@ -221,10 +245,27 @@ export class ThumbnailStore {
 		this.memory.set(key, uri);
 	}
 
+	/**
+	 * Keep a cancelled decode around until it settles. A replacement for the
+	 * same file waits for it, so the stale build cannot rename over the fresh
+	 * file (or remove it) after the replacement has written.
+	 */
+	private retire(key: string, promise: Promise<vscode.Uri | undefined>) {
+		this.retired.set(key, promise);
+		void promise.finally(() => {
+			if (this.retired.get(key) === promise) { this.retired.delete(key); }
+		}).catch(() => undefined);
+	}
+
 	/** Remove the whole cache (user-facing command); generated files return on demand. */
 	async clear() {
 		this.generation++;
 		this.memory.clear();
+		// New requests must not join a decode started before the clear.
+		for (const [key, promise] of this.inflight) { this.retire(key, promise); }
+		for (const token of this.buildTokens.values()) { token.cancelled = true; }
+		this.buildTokens.clear();
+		this.inflight.clear();
 		await fs.promises.rm(this.rootPath, { recursive: true, force: true }).catch(() => undefined);
 	}
 
@@ -236,6 +277,11 @@ export class ThumbnailStore {
 			this.memory.delete(key);
 			// Do not hand a new request the result of a decode that started
 			// before this source changed.
+			const pending = this.inflight.get(key);
+			if (pending) { this.retire(key, pending); }
+			const token = this.buildTokens.get(key);
+			if (token) { token.cancelled = true; }
+			this.buildTokens.delete(key);
 			this.inflight.delete(key);
 		}
 		const directory = path.join(this.rootPath, id.slice(0, 2), id);

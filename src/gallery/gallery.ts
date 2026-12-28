@@ -32,6 +32,10 @@ export let disposable: vscode.Disposable;
 
 /** Shared by every gallery panel; lives for the extension session. */
 let thumbnailStore: ThumbnailStore | undefined;
+/** Open panels, so a cache-wide thumbnail reset can refresh all of them. */
+const livePanels = new Set<GalleryWebview>();
+/** One regeneration at a time; concurrent requests share it. */
+let thumbnailRegeneration: Promise<void> | undefined;
 /** Shared by every gallery panel when `fexp.clipboard.shareAcrossTabs` is on. */
 const panelClipboard = new GalleryClipboard<GalleryWebview>(true);
 
@@ -114,6 +118,8 @@ export function activate(context: vscode.ExtensionContext) {
 
 export function deactivate() {
 	thumbnailStore = undefined;
+	livePanels.clear();
+	thumbnailRegeneration = undefined;
 	panelClipboard.reset();
 	if (!disposable) { return; }
 	disposable.dispose();
@@ -490,6 +496,7 @@ class GalleryWebview {
 			this.disposables,
 		);
 		this.panel.onDidDispose(() => this.dispose(), undefined, this.disposables);
+		livePanels.add(this);
 		panelClipboard.attach(this, () => this.syncClipboardState());
 		vscode.workspace.onDidChangeConfiguration(event => {
 			let changed = false;
@@ -863,6 +870,42 @@ class GalleryWebview {
 				await this.refresh(webview);
 				break;
 
+			case "POST.gallery.regenerateThumbnails": {
+				reporter.sendTelemetryEvent(`${telemetryPrefix}.regenerateThumbnails`);
+				// Let an in-flight navigation commit before clearing the cache.
+				await this.navigationQueue;
+				if (this.disposed) { return; }
+				try {
+					let task = thumbnailRegeneration;
+					if (!task) {
+						task = (async () => {
+							try {
+								await thumbnailStore?.clear();
+								// The cache is shared; every open gallery drops its
+								// cached thumbnail URLs and regenerates what it shows.
+								// Even if the requesting panel was closed during clear(),
+								// the remaining panels still get refreshed.
+								const refreshes: Array<Promise<void>> = [];
+								for (const panel of [...livePanels]) {
+									if (panel.disposed) { continue; }
+									refreshes.push(panel.refresh(panel.panel.webview));
+								}
+								await Promise.all(refreshes);
+							} finally {
+								thumbnailRegeneration = undefined;
+							}
+						})();
+						thumbnailRegeneration = task;
+					}
+					await task.catch(() => undefined);
+				} finally {
+					if (!this.disposed) {
+						webview.postMessage({ command: "POST.gallery.regenerateDone" });
+					}
+				}
+				break;
+			}
+
 			case "POST.gallery.deleteItems":
 				await this.deleteItems(Array.isArray(message.ids) ? message.ids : [], webview);
 				break;
@@ -1157,6 +1200,11 @@ class GalleryWebview {
 					}
 				}
 				this.recursiveGroups = this.customSorter.sortRecursive(groups);
+				// refresh() can interrupt a still-loading initial scan; recursive
+				// postView() still needs a root stub even though it has no folder list.
+				if (!this.contents) {
+					this.contents = utils.createFolderStub(this.rootUri);
+				}
 				this.contentsGeneration = generation;
 				this.rootMissing = false;
 				if (this.postView(webview)) {
@@ -3171,6 +3219,7 @@ class GalleryWebview {
 
 	private dispose() {
 		this.disposed = true;
+		livePanels.delete(this);
 		this.changedUris.clear();
 		this.knownMtimes.clear();
 		this.pendingStatIds.clear();

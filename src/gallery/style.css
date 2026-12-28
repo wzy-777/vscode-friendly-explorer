@@ -250,6 +250,21 @@ img {
 	margin-left: 8px;
 }
 
+/* Sits right next to the view toggles; a little extra gap marks it as an
+   action rather than a fourth view mode. */
+.regenerate-thumbnails-button {
+	margin-left: 4px;
+}
+
+.regenerate-thumbnails-button.busy {
+	opacity: 0.35;
+	cursor: default;
+}
+
+.regenerate-thumbnails-button.busy:hover {
+	background-color: transparent;
+}
+
 .sort-options {
 	display: flex;
 	align-items: center;

@@ -134,6 +134,7 @@
             }
         },
         "wzy-777.friendly-explorer/gallery.messageListener.refresh": { },
+        "wzy-777.friendly-explorer/gallery.messageListener.regenerateThumbnails": { },
         "wzy-777.friendly-explorer/gallery.messageListener.deleteItems": {
             "useTrash": {
                 "classification": "SystemMetaData",
