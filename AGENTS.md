@@ -16,7 +16,7 @@ npm run deploy        # vsce publish（需 VSCE_PAT；CI 在 production 分支�
 ```
 
 - 测试用 `.vscode/launch.json` 的 **"Run Test"**（F5），工作区必须是 `src/test/samples`。详见 `docs/testing.md`。
-- ⚠️ `npm test` 脚本指向 `./out/test/runTest.js`，但编译产物在 `dist/`，仓库也没有 `out/`；未验证可直接运行，优先用 launch 配置（详见 `docs/testing.md`）。
+- 命令行可用 `npm test`（先编译测试到 `dist/`，再运行 `dist/test/runTest.js`，自动以 `src/test/samples` 为工作区）；CI 的 Test 工作流在 Ubuntu 上用 `xvfb-run -a npm test` 执行同一套测试。需要已有 VS Code 安装或无网络时，优先用 launch 配置（详见 `docs/testing.md`）。
 
 ## 必须遵守的规则
 

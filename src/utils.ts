@@ -181,8 +181,12 @@ export function getDisplayPath(uri: vscode.Uri) {
 	return uri.path || '/';
 }
 
+function hostPlatform() {
+	return typeof process !== 'undefined' ? process.platform : '';
+}
+
 function hostIsWindows() {
-	return typeof process !== 'undefined' && process.platform === 'win32';
+	return hostPlatform() === 'win32';
 }
 
 /**
@@ -219,8 +223,8 @@ export function getRelativePath(rootUri: vscode.Uri, uri: vscode.Uri) {
 }
 
 /** Whether `uri` lives on the host's Windows file system (and needs Windows name rules). */
-export function isWindowsFileUri(uri: vscode.Uri) {
-	return uri.scheme === 'file' && hostIsWindows();
+export function isWindowsFileUri(uri: vscode.Uri, platform = hostPlatform()) {
+	return uri.scheme === 'file' && platform === 'win32';
 }
 
 /**
@@ -228,15 +232,24 @@ export function isWindowsFileUri(uri: vscode.Uri) {
  * are case-insensitive, and VS Code can report the same path with different
  * casing (workspace root `/D:/...` vs `findFiles` `/d:/...`), so listing IDs
  * and clipboard matching must use one normalized form.
+ *
+ * Lowercase the decoded path rather than `toString()`: `toString()` percent-
+ * encodes non-ASCII characters, so `%C3%9C` (Ü) and `%C3%BC` (ü) would keep
+ * different keys even though Windows treats them as the same name.
  */
-export function itemUriKey(uri: vscode.Uri) {
-	const text = uri.toString();
-	return isWindowsFileUri(uri) ? text.toLowerCase() : text;
+export function itemUriKey(uri: vscode.Uri, platform = hostPlatform()) {
+	if (!isWindowsFileUri(uri, platform)) { return uri.toString(); }
+	return uri.with({
+		authority: uri.authority.toLowerCase(),
+		path: uri.path.toLowerCase(),
+		query: (uri.query ?? '').toLowerCase(),
+		fragment: (uri.fragment ?? '').toLowerCase(),
+	}).toString();
 }
 
 /** Stable listing ID for an item URI, shared by every view and tab. */
-export function itemId(uri: vscode.Uri) {
-	return hash256(itemUriKey(uri));
+export function itemId(uri: vscode.Uri, platform = hostPlatform()) {
+	return hash256(itemUriKey(uri, platform));
 }
 
 /**
@@ -252,9 +265,22 @@ export function canSnapshotFolderNames(folder: vscode.Uri) {
 		&& (process.platform === 'win32' || process.platform === 'linux');
 }
 
-/** Key used to compare an entry name on `folder` (Windows file systems ignore case). */
-export function fileNameKey(folder: vscode.Uri, name: string) {
-	return isWindowsFileUri(folder) ? name.toLowerCase() : name;
+/**
+ * Key used to compare an entry name inside `folder`. Windows compares names
+ * case-insensitively (including non-ASCII letters). macOS file systems are
+ * normally case-insensitive and Unicode-normalization-insensitive, so fold
+ * both here; over-reporting a conflict on a case-sensitive volume is safe,
+ * while letting two names collide at the destination can overwrite a file.
+ */
+export function fileNameKey(
+	folder: vscode.Uri,
+	name: string,
+	platform = hostPlatform(),
+) {
+	if (folder.scheme !== 'file') { return name; }
+	if (platform === 'win32') { return name.toLowerCase(); }
+	if (platform === 'darwin') { return name.normalize('NFC').toLowerCase(); }
+	return name;
 }
 
 /**

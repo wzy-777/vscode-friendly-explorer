@@ -110,15 +110,24 @@ let gOperationBusy = false;
 let gRegeneratingThumbnails = false;
 /** A keyboard paste is waiting for/executing against the extension. */
 let gPastePending = false;
+/** Any gallery tab in this window (or another panel) is currently pasting. */
+let gPasteActive = false;
 let gContextMenuElement = null;
 /** Snapshot of the open menu's Cut/Copy ids and Paste target. */
 let gContextMenuTargets = null;
+/** Re-evaluates the open context menu's disabled states. */
+let gRefreshContextMenu = null;
 let gSearchTimer = null;
 let gSearchComposing = false;
 let gRenderRaf = 0;
 /** Extension-owned Cut/Copy clipboard (ids are only used for the dimmed cut state). */
 let gClipboard = { count: 0, isCut: false };
 let gCutIds = new Set();
+
+/** Destructive local actions wait for a running operation or paste. */
+function isLocalActionBusy() {
+	return gOperationBusy || gPastePending;
+}
 
 const isMac = /Mac|iPhone|iPad|iPod/.test(navigator.platform || navigator.userAgent);
 
@@ -191,6 +200,7 @@ function trimCache(cache, limit, isActive) {
 
 function hideContextMenu() {
 	gContextMenuTargets = null;
+	gRefreshContextMenu = null;
 	if (!gContextMenuElement) { return; }
 	const element = gContextMenuElement;
 	gContextMenuElement = null;
@@ -206,6 +216,7 @@ function showContextMenu(x, y, items) {
 	// padding, so the focusout handler does not treat that as leaving the menu.
 	menu.tabIndex = -1;
 
+	const entries = [];
 	for (const item of items) {
 		if (item.separator) {
 			const separator = document.createElement("div");
@@ -219,10 +230,16 @@ function showContextMenu(x, y, items) {
 		button.className = "context-menu-item";
 		button.setAttribute("role", "menuitem");
 		button.textContent = item.label;
-		button.disabled = item.disabled === true;
+		const isDisabled = () => (typeof item.getDisabled === "function"
+			? item.getDisabled() === true
+			: item.disabled === true);
+		button.disabled = isDisabled();
 		if (item.command) { button.dataset.menuCommand = item.command; }
+		entries.push({ item, button, isDisabled });
 		button.addEventListener("click", () => {
-			if (item.disabled) { return; }
+			// Re-evaluate on click: shared clipboard/busy state may have changed
+			// since the menu was opened.
+			if (isDisabled()) { return; }
 			hideContextMenu();
 			item.action();
 		});
@@ -273,6 +290,34 @@ function showContextMenu(x, y, items) {
 	menu.style.left = `${Math.max(4, Math.min(x, window.innerWidth - rect.width - 4))}px`;
 	menu.style.top = `${Math.max(4, Math.min(y, window.innerHeight - rect.height - 4))}px`;
 	gContextMenuElement = menu;
+	gRefreshContextMenu = () => {
+		const active = document.activeElement;
+		const disabledStates = entries.map(entry => entry.isDisabled());
+		const activeIndex = entries.findIndex(entry => entry.button === active);
+		let nextFocus = null;
+		if (activeIndex >= 0 && disabledStates[activeIndex] && !active.disabled) {
+			// The focused item is about to be disabled: hand focus to the next
+			// enabled item before disabling it so focusout does not close the menu.
+			for (let offset = 1; offset <= entries.length; offset++) {
+				const index = (activeIndex + offset) % entries.length;
+				if (!disabledStates[index]) {
+					nextFocus = entries[index].button;
+					break;
+				}
+			}
+		}
+		// Enable items first so a replacement focus target is focusable, then
+		// move focus before disabling the previously focused item.
+		for (let index = 0; index < entries.length; index++) {
+			const button = entries[index].button;
+			if (!disabledStates[index] && button.disabled) { button.disabled = false; }
+		}
+		if (nextFocus) { nextFocus.focus(); }
+		for (let index = 0; index < entries.length; index++) {
+			const button = entries[index].button;
+			if (disabledStates[index] && !button.disabled) { button.disabled = true; }
+		}
+	};
 	const first = menu.querySelector(".context-menu-item:not(:disabled)");
 	if (first) { first.focus(); }
 }
@@ -471,6 +516,12 @@ function initMessageListeners() {
 			case "POST.gallery.pasteDone":
 				gPastePending = false;
 				DOMManager.endOperation();
+				DOMManager.refreshContextMenuState();
+				break;
+			case "POST.gallery.pasteState":
+				gPasteActive = message.busy === true;
+				DOMManager.renderLoading();
+				DOMManager.refreshContextMenuState();
 				break;
 			case "POST.gallery.regenerateDone":
 				DOMManager.finishRegeneratingThumbnails();
@@ -584,9 +635,15 @@ class DOMManager {
 
 	static renderLoading() {
 		const status = document.querySelector(".toolbar .loading-status");
-		if (!status) { return; }
-		status.hidden = !(gScanLoading || gOperationBusy || gPastePending
-			|| gPathPending || gRegeneratingThumbnails);
+		if (status) {
+			status.hidden = !(gScanLoading || gOperationBusy || gPastePending || gPasteActive
+				|| gPathPending || gRegeneratingThumbnails);
+		}
+		// Busy-state changes also gate the toolbar Delete button.
+		const deleteButton = document.querySelector(".toolbar .delete-button");
+		if (deleteButton) {
+			deleteButton.disabled = gSelection.size === 0 || isLocalActionBusy();
+		}
 	}
 
 	static setLoading(loading) {
@@ -598,11 +655,13 @@ class DOMManager {
 	static beginOperation() {
 		gOperationBusy = true;
 		DOMManager.renderLoading();
+		DOMManager.refreshContextMenuState();
 	}
 
 	static endOperation() {
 		gOperationBusy = false;
 		DOMManager.renderLoading();
+		DOMManager.refreshContextMenuState();
 	}
 
 	static handleError(message) {
@@ -615,6 +674,7 @@ class DOMManager {
 		}
 		DOMManager.endOperation();
 		DOMManager.setLoading(false);
+		DOMManager.refreshContextMenuState();
 	}
 
 	static scheduleRender() {
@@ -1139,23 +1199,12 @@ class DOMManager {
 		for (const [groupId, rendered] of gRenderedGroups) {
 			rendered.section.classList.toggle("cut", gCutIds.has(groupId));
 		}
-		DOMManager.refreshContextMenuClipboardState();
+		DOMManager.refreshContextMenuState();
 	}
 
-	/** Keep an open context menu's Paste item in sync with shared clipboard changes. */
-	static refreshContextMenuClipboardState() {
-		if (!gContextMenuElement) { return; }
-		const paste = gContextMenuElement.querySelector(
-			".context-menu-item[data-menu-command='paste']"
-		);
-		if (!paste) { return; }
-		const disabled = gClipboard.count === 0 || gOperationBusy || gPastePending;
-		if (paste.disabled === disabled) { return; }
-		paste.disabled = disabled;
-		if (disabled && document.activeElement === paste) {
-			const next = gContextMenuElement.querySelector(".context-menu-item:not(:disabled)");
-			if (next) { next.focus(); }
-		}
+	/** Keep an open context menu's item states in sync with busy/clipboard changes. */
+	static refreshContextMenuState() {
+		if (typeof gRefreshContextMenu === "function") { gRefreshContextMenu(); }
 	}
 
 	static mergeCardMeta(element, meta) {
@@ -1430,6 +1479,11 @@ class DOMManager {
 				bar.dataset.id = groupId;
 				bar.dataset.kind = "folder";
 				bar.dataset.virtualPlaceholder = "1";
+				// The root group bar's folder is the open root itself; keep the
+				// path on the placeholder so root-group menu actions stay disabled.
+				if (typeof entry.group.path === "string" && entry.group.path.length > 0) {
+					bar.dataset.path = entry.group.path;
+				}
 			}
 			section.append(bar, grid);
 			rendered = { section, bar, grid, renderedIds: new Set(), groupId };
@@ -1494,6 +1548,9 @@ class DOMManager {
 			if (count.textContent !== text) { count.textContent = text; }
 		}
 		rendered.bar.dataset.id = group.id;
+		if (typeof group.path === "string" && group.path.length > 0) {
+			rendered.bar.dataset.path = group.path;
+		}
 	}
 
 	static renderGroupItems(entry, viewTop, viewBottom) {
@@ -1647,7 +1704,9 @@ class DOMManager {
 			}
 		}
 		const deleteButton = document.querySelector(".toolbar .delete-button");
-		if (deleteButton) { deleteButton.disabled = selectedCount === 0; }
+		if (deleteButton) {
+			deleteButton.disabled = selectedCount === 0 || isLocalActionBusy();
+		}
 	}
 
 	/** Only mounted elements need a class update; offscreen state lives in gSelection. */
@@ -2663,6 +2722,10 @@ class EventListener {
 	/* ------------------------------ drag & drop ------------------------------ */
 
 	static onDragStart(event) {
+		if (isLocalActionBusy()) {
+			event.preventDefault();
+			return;
+		}
 		// Dragging items is an item-selection gesture; a name text selection
 		// left over from a previous drag must not hijack the next Ctrl/Cmd+C.
 		EventListener.clearTextSelection();
@@ -2738,6 +2801,10 @@ class EventListener {
 	}
 
 	static onDrop(event) {
+		if (isLocalActionBusy()) {
+			EventListener.onDragEnd();
+			return;
+		}
 		const target = EventListener.resolveDropFolder(event);
 		EventListener.clearDropTargets();
 		if (!target || gDragIds.size === 0 || gDragIds.has(target.id)) { return; }
@@ -3091,7 +3158,8 @@ class EventListener {
 			{
 				label: tr("webview.menu.paste"),
 				command: "paste",
-				disabled: gClipboard.count === 0 || gOperationBusy || gPastePending,
+				getDisabled: () => gClipboard.count === 0 || gOperationBusy
+					|| gPastePending || gPasteActive,
 				// An empty-space menu has no explicit target: wait for an
 				// in-flight navigation just like the keyboard shortcut.
 				action: () => EventListener.pasteItems(
@@ -3101,19 +3169,21 @@ class EventListener {
 			},
 			{
 				label: tr("webview.menu.moveToFolder"),
-				disabled: ids.length === 0 || gOperationBusy || gPastePending || rootGroupContext,
+				getDisabled: () => ids.length === 0 || rootGroupContext || gOperationBusy
+					|| gPastePending,
 				action: () => EventListener.moveToFolder(ids),
 			},
 			{
 				label: tr("webview.menu.rename"),
 				// Rename acts on one entry: the right-clicked item/folder, or
 				// the single selected item when the menu was opened on empty space.
-				disabled: revealId === undefined,
+				getDisabled: () => revealId === undefined || gOperationBusy || gPastePending,
 				action: () => EventListener.renameItem(revealId),
 			},
 			{
 				label: tr("webview.menu.delete"),
-				disabled: ids.length === 0 || gOperationBusy || gPastePending || rootGroupContext,
+				getDisabled: () => ids.length === 0 || rootGroupContext || gOperationBusy
+					|| gPastePending,
 				action: () => EventListener.deleteItems(ids),
 			},
 			{ separator: true },
@@ -3136,6 +3206,7 @@ class EventListener {
 			{ separator: true },
 			{
 				label: tr("webview.menu.newFolder"),
+				getDisabled: () => isLocalActionBusy(),
 				action: () => EventListener.createFolder(targetFolderId),
 			},
 		]);
@@ -3163,9 +3234,11 @@ class EventListener {
 	}
 
 	static pasteItems(targetFolderId, settleNavigation = false) {
-		if (gOperationBusy || gPastePending) { return; }
+		if (gOperationBusy || gPastePending || gPasteActive) { return; }
+		// Every paste stays busy until the extension confirms pasteDone; an
+		// explicit-target paste must not be cleared by an unrelated responseView.
+		gPastePending = true;
 		DOMManager.beginOperation();
-		if (settleNavigation === true) { gPastePending = true; }
 		vscode.postMessage({
 			command: "POST.gallery.pasteItems",
 			targetFolderId,
@@ -3193,6 +3266,7 @@ class EventListener {
 	}
 
 	static renameItem(itemId) {
+		if (isLocalActionBusy()) { return; }
 		if (typeof itemId !== "string" || itemId.length === 0) { return; }
 		// Keep the spinner visible while the input box is open and the rename
 		// is running; metadata batches must not clear it.
@@ -3204,6 +3278,7 @@ class EventListener {
 	}
 
 	static moveToFolder(ids) {
+		if (isLocalActionBusy()) { return; }
 		if (!Array.isArray(ids) || ids.length === 0) { return; }
 		// The extension shows a folder picker/path prompt; keep the progress
 		// indicator up until it resolves (responseError clears it on cancel).
@@ -3215,6 +3290,7 @@ class EventListener {
 	}
 
 	static createFolder(parentFolderId) {
+		if (isLocalActionBusy()) { return; }
 		// Keep the spinner visible while the input box is open and the folder
 		// is being created; metadata batches must not clear it.
 		DOMManager.beginOperation();
@@ -3291,6 +3367,7 @@ class EventListener {
 	}
 
 	static deleteItems(ids) {
+		if (isLocalActionBusy()) { return; }
 		if (!Array.isArray(ids) || ids.length === 0) { return; }
 		// Show progress right away: the confirmation dialog and the delete
 		// round-trips can take a moment on remote file systems. Background
@@ -3396,7 +3473,8 @@ class EventListener {
 							? (menuTargets.rootGroup ? [] : menuTargets.ids)
 							: [...gSelection];
 						if (ids.length > 0) { EventListener.copyItems(ids); }
-					} else if (gClipboard.count > 0 && !gOperationBusy && !gPastePending) {
+					} else if (gClipboard.count > 0 && !gOperationBusy && !gPastePending
+						&& !gPasteActive) {
 						// Without an explicit folder target, paste into the
 						// folder currently open in the gallery. The extension
 						// waits for an in-flight navigation before resolving
@@ -3440,6 +3518,7 @@ class EventListener {
 
 		if (event.key === "F2") {
 			event.preventDefault();
+			if (isLocalActionBusy()) { return; }
 			if (gSelection.size === 1) {
 				EventListener.renameItem([...gSelection][0]);
 			}
@@ -3448,6 +3527,10 @@ class EventListener {
 
 		const deleteKey = event.key === "Delete" || (isMac && event.key === "Backspace" && !event.metaKey);
 		if (deleteKey) {
+			if (isLocalActionBusy()) {
+				event.preventDefault();
+				return;
+			}
 			if (gSelection.size > 0) {
 				event.preventDefault();
 				EventListener.deleteSelection();

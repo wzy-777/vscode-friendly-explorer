@@ -5,7 +5,7 @@ import * as os from 'os';
 import * as path from 'path';
 
 import * as utils from '../../utils';
-import { canUseFastFileOperations, fastCopyFile, fastRename, fastStat } from '../../node_fs';
+import { canUseFastFileOperations, fastCopyFile, fastRealpath, fastRename, fastStat } from '../../node_fs';
 
 suite('wzy-777.friendly-explorer: Extension Test Suite', () => {
 	vscode.window.showInformationMessage('Start all tests.');
@@ -188,7 +188,8 @@ suite('wzy-777.friendly-explorer: Extension Test Suite', () => {
 		assert.isFalse(utils.canSnapshotFolderNames(vscode.Uri.parse('untitled:/tmp')));
 		assert.strictEqual(
 			utils.fileNameKey(fileUri, 'README.md'),
-			process.platform === 'win32' ? 'readme.md' : 'README.md',
+			process.platform === 'win32' || process.platform === 'darwin'
+				? 'readme.md' : 'README.md',
 		);
 	});
 
@@ -220,6 +221,32 @@ suite('wzy-777.friendly-explorer: Extension Test Suite', () => {
 			assert.isTrue(await fastRename(source, moved));
 			assert.isFalse(await fastRename(moved, copy), 'destination exists');
 			assert.strictEqual(await fs.promises.readFile(moved.fsPath, 'utf8'), 'hello');
+		} finally {
+			await fs.promises.rm(dir, { recursive: true, force: true });
+		}
+	});
+
+	test('node_fs fastRealpath resolves symlinks and junctions', async () => {
+		const dir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'fexp-real-'));
+		try {
+			const realDir = path.join(dir, 'real');
+			const nested = path.join(realDir, 'nested');
+			const link = path.join(dir, 'link');
+			await fs.promises.mkdir(nested, { recursive: true });
+			await fs.promises.symlink(
+				realDir,
+				link,
+				process.platform === 'win32' ? 'junction' : 'dir',
+			);
+			const resolved = await fastRealpath(vscode.Uri.file(path.join(link, 'nested')));
+			assert.isDefined(resolved);
+			const expected = await fs.promises.realpath(nested);
+			assert.strictEqual(
+				resolved!.fsPath.toLowerCase(),
+				vscode.Uri.file(expected).fsPath.toLowerCase(),
+			);
+			assert.isUndefined(await fastRealpath(vscode.Uri.parse('untitled:/tmp')));
+			assert.isUndefined(await fastRealpath(vscode.Uri.file(path.join(dir, 'missing'))));
 		} finally {
 			await fs.promises.rm(dir, { recursive: true, force: true });
 		}

@@ -33,6 +33,7 @@ import {
 	isEqualOrParentUri,
 	itemId,
 	itemUriKey,
+	fileNameKey,
 	readPackageJSON,
 	readRecursiveGroups,
 	relativeFolderLabel,
@@ -349,19 +350,51 @@ suite('wzy-777.friendly-explorer: Gallery Test Suite', () => {
 		assert.isFalse(clipboardMatches({ items: [moved, b], isCut: true }, snapshot));
 	});
 
-	test('clipboardConsumedByPaste(): cleared or failed-subset cuts are consumed', () => {
+	test('clipboardConsumedByPaste(): only a paste that shrank the snapshot counts', () => {
 		const a = clipboardEntry('a.txt');
 		const b = clipboardEntry('b.txt');
 		const c = clipboardEntry('c.txt');
 		const snapshot: TClipboardState = { items: [a, b], isCut: true };
+		const remaining: TClipboardState = { items: [b], isCut: true };
+		const consumed = [{ snapshot, remaining }];
+
+		// Cleared by a paste: no clipboard left to retry.
 		assert.isTrue(clipboardConsumedByPaste(undefined, snapshot));
-		assert.isTrue(clipboardConsumedByPaste({ items: [b], isCut: true }, snapshot));
-		assert.isTrue(clipboardConsumedByPaste({ items: [], isCut: true }, snapshot));
 		assert.isFalse(clipboardConsumedByPaste({ items: [a, b], isCut: true }, snapshot));
-		assert.isFalse(clipboardConsumedByPaste({ items: [a, b], isCut: false }, snapshot));
-		assert.isFalse(clipboardConsumedByPaste({ items: [c], isCut: true }, snapshot));
-		assert.isFalse(clipboardConsumedByPaste({ items: [a, c], isCut: true }, snapshot));
-		assert.isFalse(clipboardConsumedByPaste({ items: [a, b, c], isCut: true }, snapshot));
+		assert.isFalse(clipboardConsumedByPaste({ items: [a], isCut: true }, snapshot));
+		assert.isFalse(clipboardConsumedByPaste({ items: [b], isCut: true }, snapshot),
+			'a prune or a new subset Cut is not a paste consumption');
+		assert.isTrue(clipboardConsumedByPaste({ items: [b], isCut: true }, snapshot, consumed));
+		assert.isFalse(clipboardConsumedByPaste({ items: [a], isCut: true }, snapshot, consumed));
+		assert.isFalse(clipboardConsumedByPaste({ items: [c], isCut: true }, snapshot, consumed));
+		assert.isFalse(clipboardConsumedByPaste({ items: [a, b], isCut: false }, snapshot, consumed));
+
+		const fullyConsumed = [{ snapshot, remaining: undefined }];
+		assert.isTrue(clipboardConsumedByPaste(undefined, snapshot, fullyConsumed));
+		assert.isFalse(clipboardConsumedByPaste({ items: [c], isCut: true }, snapshot, fullyConsumed),
+			'an unrelated replacement clipboard is not consumed');
+
+		// A retry chain (S -> [b,c] -> [b]) still marks the original snapshot
+		// consumed when a waiting paste resumes against the final state.
+		const abc: TClipboardState = { items: [a, b, c], isCut: true };
+		const bc: TClipboardState = { items: [b, c], isCut: true };
+		const chain = [
+			{ snapshot: abc, remaining: bc },
+			{ snapshot: bc, remaining },
+		];
+		assert.isTrue(clipboardConsumedByPaste(remaining, abc, chain));
+		assert.isFalse(clipboardConsumedByPaste({ items: [c], isCut: true }, abc, chain));
+
+		// A snapshot trimmed by a missing-item preflight is also covered when
+		// the paste records both the original and trimmed snapshots.
+		const original: TClipboardState = { items: [a, b, c], isCut: true };
+		const trimmed: TClipboardState = { items: [a, b], isCut: true };
+		const lineage = [
+			{ snapshot: trimmed, remaining },
+			{ snapshot: original, remaining },
+		];
+		assert.isTrue(clipboardConsumedByPaste(remaining, original, lineage));
+
 		const copy: TClipboardState = { items: [a, b], isCut: false };
 		assert.isFalse(clipboardConsumedByPaste(undefined, copy));
 		assert.isFalse(clipboardConsumedByPaste({ items: [a], isCut: true }, copy));
@@ -385,6 +418,160 @@ suite('wzy-777.friendly-explorer: Gallery Test Suite', () => {
 		assert.isFalse(clipboard.isPasting());
 		assert.isTrue(clipboard.tryBeginPaste(b));
 		clipboard.endPaste(b);
+	});
+
+	test('GalleryClipboard: paste state, sources/target and detached owners are tracked', () => {
+		type Panel = { name: string };
+		const a: Panel = { name: 'a' };
+		const b: Panel = { name: 'b' };
+		const clipboard = new GalleryClipboard<Panel>(true);
+		clipboard.attach(a, () => undefined);
+		clipboard.attach(b, () => undefined);
+		const busy: boolean[] = [];
+		const stop = clipboard.addPasteStateListener(state => busy.push(state));
+
+		const entries = [clipboardEntry('a.txt'), clipboardEntry('sub', 'folder')];
+		const target = vscode.Uri.file('/home/user/target');
+		assert.isTrue(clipboard.tryBeginPaste(a, entries));
+		clipboard.setPasteTarget(a, target);
+		assert.deepEqual(clipboard.pastingUris(), [
+			...entries.map(entry => entry.uri),
+			target,
+		]);
+		assert.deepEqual(busy, [true]);
+
+		// Closing the tab that started the paste keeps the guard (the file
+		// operations are still running) but marks it as detached.
+		clipboard.detach(a);
+		assert.isTrue(clipboard.isPasting());
+		assert.isTrue(clipboard.isPastingFromDetached());
+		assert.isFalse(clipboard.tryBeginPaste(b));
+		assert.deepEqual(clipboard.pastingUris(), [
+			...entries.map(entry => entry.uri),
+			target,
+		]);
+
+		clipboard.endPaste(a);
+		assert.isFalse(clipboard.isPasting());
+		assert.isFalse(clipboard.isPastingFromDetached());
+		assert.deepEqual(clipboard.pastingUris(), []);
+		assert.deepEqual(busy, [true, false]);
+
+		stop();
+		assert.isTrue(clipboard.tryBeginPaste(b, entries));
+		clipboard.endPaste(b);
+		assert.deepEqual(busy, [true, false], 'unsubscribed listeners are not called');
+	});
+
+	test('GalleryClipboard: consumption records are cleared by a new Cut/Copy or setting change', () => {
+		type Panel = { name: string };
+		const a: Panel = { name: 'a' };
+		const b: Panel = { name: 'b' };
+		const clipboard = new GalleryClipboard<Panel>(true);
+		clipboard.attach(a, () => undefined);
+		clipboard.attach(b, () => undefined);
+
+		const snapshot: TClipboardState = {
+			items: [clipboardEntry('a.txt'), clipboardEntry('b.txt')],
+			isCut: true,
+		};
+		const remaining: TClipboardState = { items: [clipboardEntry('b.txt')], isCut: true };
+		clipboard.markPasteConsumed(snapshot, remaining);
+		assert.strictEqual(clipboard.consumedPastes().length, 1);
+		clipboard.markPasteConsumed(snapshot, remaining);
+		assert.strictEqual(clipboard.consumedPastes().length, 1, 'identical records are deduped');
+		clipboard.markPasteConsumed(snapshot, {
+			items: snapshot.items.map(item => ({ ...item })),
+			isCut: true,
+		});
+		assert.strictEqual(clipboard.consumedPastes().length, 1,
+			'a paste that did not shrink the clipboard records nothing');
+		clipboard.clearConsumed();
+		assert.strictEqual(clipboard.consumedPastes().length, 0);
+
+		clipboard.markPasteConsumed(snapshot, remaining);
+		clipboard.setShared(false);
+		assert.strictEqual(clipboard.consumedPastes().length, 0,
+			'switching sharing mode drops stale consumption records');
+
+		clipboard.markPasteConsumed(snapshot, undefined);
+		clipboard.detach(a);
+		clipboard.detach(b);
+		assert.strictEqual(clipboard.consumedPastes().length, 0,
+			'the last panel closing drops consumption records');
+	});
+
+	test('GalleryClipboard: pruning keeps consumption lineage pointing at the shrunken state', () => {
+		const a = clipboardEntry('a.txt');
+		const b = clipboardEntry('b.txt');
+		const snapshot: TClipboardState = { items: [a, b], isCut: true };
+		const remaining: TClipboardState = { items: [b], isCut: true };
+		const clipboard = new GalleryClipboard<{ name: string }>(true);
+		clipboard.markPasteConsumed(snapshot, remaining);
+		clipboard.noteClipboardShrunk(remaining, undefined);
+		assert.isUndefined(clipboard.consumedPastes()[0].remaining,
+			'pruning the failed subset to nothing ends the lineage');
+		assert.isTrue(clipboardConsumedByPaste(undefined, snapshot, clipboard.consumedPastes()));
+
+		clipboard.clearConsumed();
+		const bc: TClipboardState = { items: [b, clipboardEntry('c.txt')], isCut: true };
+		clipboard.markPasteConsumed(snapshot, bc);
+		clipboard.noteClipboardShrunk(bc, remaining);
+		assert.strictEqual(clipboard.consumedPastes()[0].remaining, remaining);
+		assert.isTrue(clipboardConsumedByPaste(remaining, snapshot, clipboard.consumedPastes()));
+	});
+
+	test('GalleryClipboard: active mutations are tracked across panels and reset', () => {
+		type Panel = { name: string };
+		const a: Panel = { name: 'a' };
+		const b: Panel = { name: 'b' };
+		const clipboard = new GalleryClipboard<Panel>(true);
+		clipboard.attach(a, () => undefined);
+		clipboard.attach(b, () => undefined);
+		const one = vscode.Uri.file('/home/user/one');
+		const two = vscode.Uri.file('/home/user/two');
+		assert.deepEqual(clipboard.mutationUris(), []);
+		clipboard.beginMutation(a, [one]);
+		clipboard.beginMutation(b, [two, one]);
+		assert.deepEqual(clipboard.mutationUris(), [one, two, one]);
+		clipboard.endMutation(a);
+		assert.deepEqual(clipboard.mutationUris(), [two, one]);
+		clipboard.endMutation(b);
+		assert.deepEqual(clipboard.mutationUris(), []);
+
+		// A mutation cannot register over an active paste's sources/target.
+		clipboard.tryBeginPaste(a, [clipboardEntry('one', 'folder')]);
+		clipboard.setPasteTarget(a, one);
+		assert.isFalse(clipboard.beginMutation(b, [one]), 'overlaps the paste target');
+		assert.isFalse(clipboard.beginMutation(b, [vscode.Uri.file('/home/user/one/child')]),
+			'child of the paste target');
+		assert.isTrue(clipboard.beginMutation(b, [two]));
+		clipboard.endMutation(b);
+		clipboard.endPaste(a);
+		assert.isTrue(clipboard.beginMutation(a, [one]));
+
+		clipboard.reset();
+		assert.deepEqual(clipboard.mutationUris(), []);
+	});
+
+	test('fileNameKey() and itemUriKey(): platform name folding is testable anywhere', () => {
+		const folder = vscode.Uri.parse('file:///tmp/target');
+		// Windows folds Unicode case (Ü/ü, not just ASCII).
+		assert.strictEqual(fileNameKey(folder, 'Übersicht.txt', 'win32'), 'übersicht.txt');
+		assert.strictEqual(fileNameKey(folder, 'Report.TXT', 'win32'), 'report.txt');
+		// macOS folds case and Unicode normalization (NFC).
+		assert.strictEqual(fileNameKey(folder, 'Übersicht.txt', 'darwin'), 'übersicht.txt');
+		assert.strictEqual(fileNameKey(folder, 'e\u0301.txt', 'darwin'), 'é.txt');
+		// Linux stays byte-exact.
+		assert.strictEqual(fileNameKey(folder, 'Report.TXT', 'linux'), 'Report.TXT');
+		// Virtual file systems never fold.
+		assert.strictEqual(fileNameKey(vscode.Uri.parse('memfs:/tmp'), 'Report.TXT', 'win32'), 'Report.TXT');
+
+		const upper = vscode.Uri.parse('file:///C:/tmp/target/%C3%9Cbersicht.txt');
+		const lower = vscode.Uri.parse('file:///c:/tmp/target/%C3%BCbersicht.txt');
+		assert.strictEqual(itemUriKey(upper, 'win32'), itemUriKey(lower, 'win32'));
+		assert.strictEqual(itemId(upper, 'win32'), itemId(lower, 'win32'));
+		assert.notStrictEqual(itemUriKey(upper, 'linux'), itemUriKey(lower, 'linux'));
 	});
 
 	test('itemId() and clipboardMatches(): Windows path casing shares one identity', () => {

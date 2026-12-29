@@ -12,10 +12,16 @@ async function main() {
 		// Passed to --extensionTestsPath
 		const extensionTestsPath = path.resolve(__dirname, './suite/index');
 
+		// extension.test.ts asserts getCwd() ends with src/test/samples, so the
+		// headless runner must open that folder as the workspace just like the
+		// "Run Test" launch configuration does.
+		const samplesPath = path.resolve(extensionDevelopmentPath, 'src/test/samples');
+
 		// Download VS Code, unzip it and run the integration test
 		await runTests({
 			extensionDevelopmentPath,
 			extensionTestsPath,
+			launchArgs: [samplesPath, '--disable-extensions'],
 		});
 	} catch (err) {
 		console.error('Failed to run tests');

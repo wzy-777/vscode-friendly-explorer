@@ -11,6 +11,7 @@ import {
 	fastCaseRename,
 	fastCopyFile,
 	fastCountEntries,
+	fastRealpath,
 	fastRename,
 	fastStat,
 } from '../node_fs';
@@ -267,7 +268,12 @@ class GalleryWebview {
 	}>();
 	private visibleFolderIds: string[] = [];
 	private visibleImageIds: string[] = [];
-	private visibleGroups: Array<{ id: string, label: string, imageIds: string[] }> = [];
+	private visibleGroups: Array<{
+		id: string,
+		label: string,
+		imageIds: string[],
+		path: string,
+	}> = [];
 	private viewCounts = { folders: 0, files: 0, totalFolders: 0, totalFiles: 0 };
 	/** Items whose metadata is already being fetched, tagged with their generation. */
 	private pendingStatIds = new Map<string, number>();
@@ -321,6 +327,8 @@ class GalleryWebview {
 	private lastExpectedWatcherPrune = 0;
 	/** Debounced re-checks of clipboard entries whose paths a watcher reported deleted. */
 	private clipboardPruneTimer: ReturnType<typeof setTimeout> | undefined;
+	/** A delete arrived during a paste; restart the debounce when it ends. */
+	private clipboardPruneRestartPending = false;
 	private pendingClipboardDeleteUris = new Map<string, vscode.Uri>();
 	/** files.exclude + search.exclude patterns used by the recursive scan; watcher events under them are ignored. */
 	private scanExcludePatterns: string[] = [];
@@ -534,6 +542,12 @@ class GalleryWebview {
 		this.panel.onDidDispose(() => this.dispose(), undefined, this.disposables);
 		livePanels.add(this);
 		panelClipboard.attach(this, () => this.syncClipboardState());
+		const offPasteState = panelClipboard.addPasteStateListener(busy => {
+			if (this.disposed) { return; }
+			if (!busy) { this.rearmClipboardPrune(); }
+			this.postPasteState(this.panel.webview, busy);
+		});
+		this.disposables.push(new vscode.Disposable(offPasteState));
 		vscode.workspace.onDidChangeConfiguration(event => {
 			let changed = false;
 			if (event.affectsConfiguration('fexp.thumbnails.enabled')) {
@@ -701,6 +715,7 @@ class GalleryWebview {
 				// Send immediately (before a possibly slow scan) so a reloaded
 				// webview recovers the cut state even if content is still loading.
 				this.postClipboardState(webview);
+				this.postPasteState(webview);
 				await this.contentsReady;
 				if (this.disposed) { return; }
 				if (!this.postView(webview)) { return; }
@@ -927,7 +942,7 @@ class GalleryWebview {
 								// cached thumbnail URLs and regenerates what it shows.
 								// Even if the requesting panel was closed during clear(),
 								// the remaining panels still get refreshed.
-								const refreshes: Array<Promise<void>> = [];
+								const refreshes: Array<Promise<boolean>> = [];
 								for (const panel of [...livePanels]) {
 									if (panel.disposed) { continue; }
 									refreshes.push(panel.refresh(panel.panel.webview));
@@ -1088,6 +1103,9 @@ class GalleryWebview {
 					id: group.id,
 					label,
 					imageIds: images.map(image => image.id),
+					// Lets the webview recognize the root group bar even while its
+					// HTML (which normally carries data-path) is still a placeholder.
+					path: group.path,
 				});
 				visibleFiles += images.length;
 			}
@@ -1182,16 +1200,18 @@ class GalleryWebview {
 		this.statVisibleItems(webview, statTargets, this.contentGeneration);
 	}
 
-	private async refresh(webview: vscode.Webview, reuseStats = false) {
-		if (this.disposed) { return; }
+	private async refresh(webview: vscode.Webview, reuseStats = false): Promise<boolean> {
+		if (this.disposed) { return true; }
 		// Let user navigation win: defer the rescan until the queue drains.
 		if (this.navigationPending > 0) {
 			this.refreshQueued = true;
-			return;
+			return true;
 		}
 		if (this.refreshing) {
 			this.refreshQueued = true;
-			return;
+			// The queued scan runs next; report "not confirmed" so a caller
+			// that needs a retry (paste) can schedule one if it fails.
+			return false;
 		}
 		this.refreshing = true;
 		// An explicit scan supersedes a debounced watcher scan for the same
@@ -1235,7 +1255,7 @@ class GalleryWebview {
 				if (groups.length === 0) {
 					await GalleryWebview.throwIfRootMissing(rootUri);
 				}
-				if (isStale()) { restoreChanged(); return; }
+				if (isStale()) { restoreChanged(); return true; }
 				if (previousStats) {
 					for (const group of groups) {
 						this.restoreFileStats(group.images, previousStats, changedSnapshot, dirtySnapshot);
@@ -1254,7 +1274,7 @@ class GalleryWebview {
 				}
 			} else {
 				const folder = await utils.readFolder(rootUri);
-				if (isStale()) { restoreChanged(); return; }
+				if (isStale()) { restoreChanged(); return true; }
 				if (previousStats) {
 					this.restoreFileStats(folder.images, previousStats, changedSnapshot, dirtySnapshot);
 				}
@@ -1287,10 +1307,12 @@ class GalleryWebview {
 				if (hadPendingRefresh) { this.scheduleRefresh(); }
 				this.showError(error);
 			}
+			return false;
 		} finally {
 			this.refreshing = false;
 			this.drainQueuedRefresh();
 		}
+		return true;
 	}
 
 	/**
@@ -1905,7 +1927,8 @@ class GalleryWebview {
 			// when the event belongs to one of our own operations.
 			void thumbnailStore?.invalidate(uri);
 			// A delete/rename/move can invalidate a Cut/Copy source. Re-check
-			// after a short delay (atomic saves also report delete/create).
+			// after a short delay (atomic saves also report delete/create). This
+			// includes our own deletes: deleting a cut item must still prune it.
 			if (changeType === "delete") { this.scheduleClipboardPrune(uri); }
 			// Our own delete/move already triggers an explicit refresh; a watcher
 			// rescan on top of it would scan and stat everything twice. Match the
@@ -1947,7 +1970,11 @@ class GalleryWebview {
 			const onRootChange = (uri: vscode.Uri) => {
 				if (isRootUri(uri)) { this.scheduleRefresh(); }
 			};
-			parentWatcher.onDidDelete(onRootChange, undefined, this.watcherDisposables);
+			parentWatcher.onDidDelete(uri => {
+				if (!isRootUri(uri)) { return; }
+				this.scheduleClipboardPrune(uri);
+				this.scheduleRefresh();
+			}, undefined, this.watcherDisposables);
 			parentWatcher.onDidCreate(onRootChange, undefined, this.watcherDisposables);
 			this.watcherDisposables.push(parentWatcher);
 		}
@@ -2030,12 +2057,90 @@ class GalleryWebview {
 		}
 	}
 
+	/**
+	 * Whether any URI in `first` equals, contains, or is contained by a URI in
+	 * `second`. Lexical containment is checked first; when the Node fs fast
+	 * path is confirmed, both sides are also resolved through symlinks/junctions
+	 * so aliases (and macOS case spellings) cannot hide an overlap.
+	 */
+	private async urisOverlap(
+		first: readonly vscode.Uri[],
+		second: readonly vscode.Uri[],
+	): Promise<boolean> {
+		if (first.length === 0 || second.length === 0) { return false; }
+		const overlaps = (a: vscode.Uri, b: vscode.Uri) =>
+			utils.isEqualOrParentUri(a, b) || utils.isEqualOrParentUri(b, a);
+		if (first.some(a => second.some(b => overlaps(a, b)))) { return true; }
+		let probeUsable = false;
+		for (const uri of [...first, ...second]) {
+			if (uri.scheme !== 'file') { continue; }
+			if (await this.canUseFastOperations(uri)) {
+				probeUsable = true;
+				break;
+			}
+		}
+		if (!probeUsable) { return false; }
+		const [canonicalFirst, canonicalSecond] = await Promise.all([
+			utils.mapConcurrent(first, 16, async uri => (await fastRealpath(uri)) ?? uri),
+			utils.mapConcurrent(second, 16, async uri => (await fastRealpath(uri)) ?? uri),
+		]);
+		return canonicalFirst.some(a => canonicalSecond.some(b => overlaps(a, b)));
+	}
+
+	/**
+	 * Whether any item overlaps the sources or destination of a paste that is
+	 * currently running (possibly in another tab). Deleting, moving or renaming
+	 * a path while a cut/copy is reading the same tree can leave partial results.
+	 */
+	private pastesOverlap(items: readonly { uri: vscode.Uri }[]) {
+		return this.urisOverlap(items.map(item => item.uri), panelClipboard.pastingUris());
+	}
+
+	private async rejectIfPasteOverlap(
+		items: readonly { uri: vscode.Uri }[],
+		webview: vscode.Webview,
+	) {
+		if (!(await this.pastesOverlap(items))) { return false; }
+		vscode.window.showInformationMessage(t('gallery.info.pasteInProgress'));
+		this.postError(webview);
+		return true;
+	}
+
+	/** Whether a paste's sources/target overlap a delete/move/rename in flight. */
+	private async rejectIfMutationOverlap(
+		uris: readonly vscode.Uri[],
+		webview: vscode.Webview,
+	) {
+		if (!(await this.urisOverlap(uris, panelClipboard.mutationUris()))) { return false; }
+		vscode.window.showInformationMessage(t('gallery.info.operationInProgress'));
+		this.postError(webview);
+		return true;
+	}
+
+	/** Register the paths a delete/move/rename is about to touch. */
+	private tryBeginMutation(
+		uris: readonly vscode.Uri[],
+		webview: vscode.Webview,
+	) {
+		if (panelClipboard.beginMutation(this, uris)) { return true; }
+		// A paste started during the async overlap check; reject rather than
+		// race it now that the operations are about to start.
+		vscode.window.showInformationMessage(t('gallery.info.pasteInProgress'));
+		this.postError(webview);
+		return false;
+	}
+
+	private endMutation() {
+		panelClipboard.endMutation(this);
+	}
+
 	private async deleteItems(ids: unknown[], webview: vscode.Webview) {
 		// Resolve against the listing the webview is showing: unlike
 		// resolveItems(), this also includes recursive folder bars (including
 		// empty-folder groups) so right-click Delete can remove the folder.
 		const items = this.resolveDisplayedItems(ids);
 		if (items.length === 0) { this.postError(webview); return; }
+		if (await this.rejectIfPasteOverlap(items, webview)) { return; }
 		// Files directly in the gallery root produce a group bar whose folder
 		// is the root itself; deleting it recursively would wipe the folder
 		// open in the panel (same case renameItem() refuses).
@@ -2094,6 +2199,9 @@ class GalleryWebview {
 			"fileCount": items.filter(item => item.kind === "file").length,
 		});
 		if (confirmation !== verb) { this.postError(webview); return; }
+		// The confirmation dialog can stay open long enough for another tab to
+		// start a paste on these paths; re-check before touching them.
+		if (await this.rejectIfPasteOverlap(items, webview)) { return; }
 
 		// Delete in parallel: every awaited request is a full round-trip to the
 		// file service (and to the remote host in SSH workspaces).
@@ -2101,22 +2209,28 @@ class GalleryWebview {
 			items.map(item => item.uri),
 			useTrash,
 		);
-		const results = await utils.mapConcurrent(
-			items,
-			operationLimit,
-			async (item) => {
-				this.expectWatcherChange(item.uri, item.kind === "folder", "delete");
-				try {
-					await vscode.workspace.fs.delete(item.uri, {
-						recursive: item.kind === "folder",
-						useTrash,
-					});
-					return undefined;
-				} catch (error) {
-					return `${item.name}: ${error instanceof Error ? error.message : String(error)}`;
-				}
-			},
-		);
+		if (!this.tryBeginMutation(items.map(item => item.uri), webview)) { return; }
+		let results: Array<string | undefined>;
+		try {
+			results = await utils.mapConcurrent(
+				items,
+				operationLimit,
+				async (item) => {
+					this.expectWatcherChange(item.uri, item.kind === "folder", "delete");
+					try {
+						await vscode.workspace.fs.delete(item.uri, {
+							recursive: item.kind === "folder",
+							useTrash,
+						});
+						return undefined;
+					} catch (error) {
+						return `${item.name}: ${error instanceof Error ? error.message : String(error)}`;
+					}
+				},
+			);
+		} finally {
+			this.endMutation();
+		}
 		const errors = results.filter((message): message is string => typeof message === "string");
 		await this.refresh(webview, true);
 		// If the post-operation rescan failed, the old listing (with the
@@ -2138,6 +2252,7 @@ class GalleryWebview {
 
 		const items = this.resolveItems(ids);
 		if (items.length === 0) { this.postError(webview); return; }
+		if (await this.rejectIfPasteOverlap(items, webview)) { return; }
 		if (items.some(item => item.id === target.id)) {
 			vscode.window.showErrorMessage(t('gallery.error.moveIntoSelf'));
 			this.postError(webview);
@@ -2158,9 +2273,12 @@ class GalleryWebview {
 			this.postError(webview);
 			return;
 		}
+		if (await this.rejectIfPasteOverlap(items, webview)) { return; }
 
 		const targetUri = await this.pickMoveTargetFolder(items);
 		if (!targetUri || this.disposed) { this.postError(webview); return; }
+		// The folder picker can stay open while another tab starts a paste.
+		if (await this.rejectIfPasteOverlap(items, webview)) { return; }
 		const targetName = utils.getUriName(targetUri);
 
 		if (items.some(item => item.kind === "folder"
@@ -2389,17 +2507,17 @@ class GalleryWebview {
 		// group URI normalization (a drive root is "/c:/", dirname is "/c:").
 		const movable = items.filter(item => !GalleryWebview.isDirectChildOf(item, target.uri));
 		if (movable.length === 0) { this.postError(webview); return; }
+		if (await this.rejectIfPasteOverlap([...movable, { uri: target.uri }], webview)) { return; }
 		const itemIds = new Set(movable.map(item => item.id));
 
 		// Windows/NTFS (local or remote) treats README.md and Readme.md as the
 		// same destination; a case-sensitive check would let both through and
-		// one concurrent rename could silently overwrite the other.
-		const caseInsensitive = utils.isWindowsFileUri(target.uri);
+		// one concurrent rename could silently overwrite the other. Compare
+		// decoded names: percent-encoded URI text defeats Unicode folding.
 		const destinations = new Map<string, string>();
 		const duplicateNames = new Set<string>();
 		for (const item of movable) {
-			const destinationKey = vscode.Uri.joinPath(target.uri, item.name).toString();
-			const key = caseInsensitive ? destinationKey.toLowerCase() : destinationKey;
+			const key = utils.fileNameKey(target.uri, item.name);
 			const existing = destinations.get(key);
 			if (existing !== undefined) {
 				// Mark both colliding names so neither reaches the rename loop.
@@ -2449,27 +2567,40 @@ class GalleryWebview {
 			this.postError(webview);
 			return;
 		}
+		if (await this.rejectIfPasteOverlap([...movable, { uri: target.uri }], webview)) { return; }
 
-		const results = await utils.mapConcurrent(
-			movable,
-			operationLimit,
-			async (item) => {
-				const destination = vscode.Uri.joinPath(target.uri, item.name);
-				this.expectWatcherChange(item.uri, item.kind === "folder", "delete");
-				// Only the destination folder's own create is ours; external
-				// creates below it should still trigger a refresh.
-				this.expectWatcherChange(destination, item.kind === "folder", "create", false);
-				try {
-					const moved = useFastPath && (await fastRename(item.uri, destination));
-					if (!moved) {
-						await vscode.workspace.fs.rename(item.uri, destination, { overwrite: false });
+		if (!this.tryBeginMutation([
+			...movable.map(item => item.uri),
+			...movable.map(item => vscode.Uri.joinPath(target.uri, item.name)),
+			target.uri,
+		], webview)) {
+			return;
+		}
+		let results: Array<string | undefined>;
+		try {
+			results = await utils.mapConcurrent(
+				movable,
+				operationLimit,
+				async (item) => {
+					const destination = vscode.Uri.joinPath(target.uri, item.name);
+					this.expectWatcherChange(item.uri, item.kind === "folder", "delete");
+					// Only the destination folder's own create is ours; external
+					// creates below it should still trigger a refresh.
+					this.expectWatcherChange(destination, item.kind === "folder", "create", false);
+					try {
+						const moved = useFastPath && (await fastRename(item.uri, destination));
+						if (!moved) {
+							await vscode.workspace.fs.rename(item.uri, destination, { overwrite: false });
+						}
+						return undefined;
+					} catch (error) {
+						return `${item.name}: ${error instanceof Error ? error.message : String(error)}`;
 					}
-					return undefined;
-				} catch (error) {
-					return `${item.name}: ${error instanceof Error ? error.message : String(error)}`;
-				}
-			},
-		);
+				},
+			);
+		} finally {
+			this.endMutation();
+		}
 		const errors = results.filter((message): message is string => typeof message === "string");
 
 		reporter.sendTelemetryEvent(telemetryEvent, {}, {
@@ -2551,7 +2682,8 @@ class GalleryWebview {
 	/**
 	 * Queue a debounced existence check for clipboard entries under a watcher-
 	 * reported deleted URI. The delay avoids pruning on atomic saves, which
-	 * report delete/create pairs.
+	 * report delete/create pairs; each new delete restarts the window so a
+	 * late event in a burst still gets the full delay.
 	 */
 	private scheduleClipboardPrune(deletedUri: vscode.Uri) {
 		if (this.disposed) { return; }
@@ -2560,20 +2692,47 @@ class GalleryWebview {
 			return;
 		}
 		this.pendingClipboardDeleteUris.set(GalleryWebview.watcherUriKey(deletedUri), deletedUri);
+		this.rearmClipboardPrune(true);
+	}
+
+	/**
+	 * Start the prune timer unless one is already running or a paste is in
+	 * flight. The paste-end listener calls this again, so pruning never
+	 * races a paste or spins while it waits.
+	 */
+	private rearmClipboardPrune(restart = false) {
+		if (this.disposed) { return; }
+		if (restart) { this.clipboardPruneRestartPending = true; }
+		if (panelClipboard.isPasting()) { return; }
+		if (this.pendingClipboardDeleteUris.size === 0) {
+			this.clipboardPruneRestartPending = false;
+			return;
+		}
+		const shouldRestart = restart || this.clipboardPruneRestartPending;
+		this.clipboardPruneRestartPending = false;
+		if (shouldRestart && this.clipboardPruneTimer !== undefined) {
+			clearTimeout(this.clipboardPruneTimer);
+			this.clipboardPruneTimer = undefined;
+		}
 		if (this.clipboardPruneTimer !== undefined) { return; }
 		const run = () => {
 			this.clipboardPruneTimer = undefined;
-			if (this.disposed) { return; }
-			if (panelClipboard.isPasting()) {
-				// Do not race the active paste's own clipboard cleanup.
-				this.clipboardPruneTimer = setTimeout(run, CLIPBOARD_PRUNE_DELAY_MS);
-				return;
-			}
+			if (this.disposed || panelClipboard.isPasting()) { return; }
+			if (this.pendingClipboardDeleteUris.size === 0) { return; }
 			const uris = [...this.pendingClipboardDeleteUris.values()];
 			this.pendingClipboardDeleteUris.clear();
 			void this.pruneDeletedClipboardSources(uris);
 		};
 		this.clipboardPruneTimer = setTimeout(run, CLIPBOARD_PRUNE_DELAY_MS);
+	}
+
+	/** Re-queue deleted URIs whose checks were interrupted by an active paste. */
+	private requeueClipboardDeletes(deletedUris: readonly vscode.Uri[]) {
+		if (this.disposed) { return; }
+		for (const uri of deletedUris) {
+			this.pendingClipboardDeleteUris.set(GalleryWebview.watcherUriKey(uri), uri);
+		}
+		this.rearmClipboardPrune();
 	}
 
 	/** Drop clipboard entries whose source URIs no longer exist and notify every panel. */
@@ -2588,23 +2747,38 @@ class GalleryWebview {
 			item,
 			exists: await this.clipboardSourceExists(item.uri, false),
 		}));
-		if (this.disposed || panelClipboard.isPasting()) { return; }
+		if (this.disposed) { return; }
+		if (panelClipboard.isPasting()) {
+			// Do not race the active paste's own clipboard cleanup; check again
+			// after it finishes instead of dropping the queued deletions.
+			this.requeueClipboardDeletes(deletedUris);
+			return;
+		}
 		const missingIds = new Set(
 			checks.filter(check => !check.exists).map(check => check.item.id));
 		if (missingIds.size === 0) { return; }
 		// Re-read: another panel may have replaced the clipboard while statting.
+		// Only apply results to the exact state they were computed for; a new
+		// Cut/Copy of the same path may legitimately reuse the same item id.
 		const latest = panelClipboard.get(this);
-		if (!latest) { return; }
+		if (!latest || latest !== state) { return; }
 		const remaining = latest.items.filter(item => !missingIds.has(item.id));
 		if (remaining.length === latest.items.length) { return; }
-		panelClipboard.set(this, remaining.length > 0
+		const nextState = remaining.length > 0
 			? { items: remaining, isCut: latest.isCut }
-			: undefined);
+			: undefined;
+		panelClipboard.noteClipboardShrunk(latest, nextState);
+		panelClipboard.set(this, nextState);
 	}
 
 	private postClipboardState(webview: vscode.Webview) {
 		if (this.disposed) { return; }
 		webview.postMessage(clipboardStateMessage(panelClipboard.get(this)));
+	}
+
+	private postPasteState(webview: vscode.Webview, busy = panelClipboard.isPasting()) {
+		if (this.disposed) { return; }
+		webview.postMessage({ command: "POST.gallery.pasteState", busy });
 	}
 
 	/** Re-post this panel's clipboard after a shared change from another panel. */
@@ -2632,6 +2806,8 @@ class GalleryWebview {
 			return;
 		}
 		// Notifies this panel, and every panel when the clipboard is shared.
+		// A user Cut/Copy replaces any earlier paste-consumption record.
+		panelClipboard.clearConsumed();
 		panelClipboard.set(this, { items, isCut });
 
 		const folderCount = items.filter(item => item.kind === "folder").length;
@@ -2671,15 +2847,22 @@ class GalleryWebview {
 		// One paste at a time across every gallery panel: concurrent pastes
 		// from two tabs sharing the clipboard would race on the same sources
 		// and could leave successfully moved items in the cut clipboard.
-		if (!panelClipboard.tryBeginPaste(this)) {
-			vscode.window.showInformationMessage(t('gallery.info.pasteInProgress'));
+		if (!panelClipboard.tryBeginPaste(this, clipboard.items)) {
+			vscode.window.showInformationMessage(t(panelClipboard.isPastingFromDetached()
+				? 'gallery.info.pasteInBackground'
+				: 'gallery.info.pasteInProgress'));
 			this.postError(webview);
 			return;
 		}
 		try {
-			// A paste that waited (navigation or another tab's paste) must not
-			// re-run a cut snapshot that an earlier paste already consumed.
-			if (clipboardConsumedByPaste(panelClipboard.get(this), clipboard)) {
+			// A paste that waited for a navigation must not re-run a cut snapshot
+			// that an earlier paste already consumed. Only a paste that actually
+			// shrank the clipboard counts; a prune or a new subset Cut does not.
+			if (clipboardConsumedByPaste(
+				panelClipboard.get(this),
+				clipboard,
+				panelClipboard.consumedPastes(),
+			)) {
 				this.postError(webview);
 				return;
 			}
@@ -2689,13 +2872,34 @@ class GalleryWebview {
 				this.postError(webview);
 				return;
 			}
+			panelClipboard.setPasteTarget(this, target);
+			// Refuse a deleted or non-folder target first: workspace.fs.rename and
+			// copy create missing parent folders, so pasting into a missing gallery
+			// root would silently resurrect the deleted folder.
+			let targetType = vscode.FileType.Unknown;
+			try {
+				targetType = (await vscode.workspace.fs.stat(target)).type;
+			} catch (error) {
+				if (GalleryWebview.isFileNotFound(error)) {
+					vscode.window.showErrorMessage(t('gallery.error.targetGone'));
+				} else {
+					this.showError(error);
+				}
+				this.postError(webview);
+				return;
+			}
+			if ((targetType & vscode.FileType.Directory) === 0) {
+				vscode.window.showErrorMessage(t('gallery.error.targetGone'));
+				this.postError(webview);
+				return;
+			}
+			const pasteUris = [...clipboard.items.map(item => item.uri), target];
+			// Deletion/move/rename can already be running in another tab; do not
+			// start reading or writing the same tree underneath it.
+			if (await this.rejectIfMutationOverlap(pasteUris, webview)) { return; }
 			const isCut = clipboard.isCut;
 			let activeClipboard = clipboard;
 			const destinations = new Set<string>();
-			// Windows/NTFS (local or remote Windows) treats README.md and
-			// Readme.md as the same destination; case-sensitive dedupe would
-			// let two concurrent operations race and one overwrite the other.
-			const caseInsensitive = utils.isWindowsFileUri(target);
 			const operationLimit = this.getFileOperationConcurrency(
 				[...clipboard.items.map(item => item.uri), target],
 				false,
@@ -2708,6 +2912,11 @@ class GalleryWebview {
 				this.getNameSnapshot(target, clipboard.items.length, operationLimit),
 				this.canUseFastOperations(target),
 			]);
+			// Resolve symlinks/junctions once so an aliased target or source cannot
+			// bypass the inside-source check that lexical URI comparison misses.
+			const canonicalTarget = useFastPath
+				? (await fastRealpath(target)) ?? target
+				: target;
 			const checks = await utils.mapConcurrent(
 				clipboard.items,
 				operationLimit,
@@ -2717,14 +2926,37 @@ class GalleryWebview {
 					if (!(await this.clipboardSourceExists(item.uri, useFastPath))) {
 						return { missing: item };
 					}
+					const canonicalSource = useFastPath
+						? await fastRealpath(item.uri)
+						: undefined;
+					// Cutting into the folder that already holds the item is a
+					// no-op, not a name conflict (e.g. two tabs on one folder).
+					const parent = utils.getParentUri(item.uri);
+					if (isCut && parent && utils.isSameFolderUri(parent, target)) {
+						return { skipped: item };
+					}
+					if (isCut && parent && useFastPath) {
+						// Resolve the entry's own parent, not the item: a symlink
+						// entry is moved as a link, even if its target lives in the
+						// destination folder.
+						const canonicalParent = await fastRealpath(parent);
+						if (canonicalParent
+							&& utils.isSameFolderUri(canonicalParent, canonicalTarget)) {
+							return { skipped: item };
+						}
+					}
 					// Copying/moving a folder into itself or one of its
 					// descendants would recurse forever or destroy the source.
-					if (utils.isEqualOrParentUri(target, item.uri)) {
+					if (utils.isEqualOrParentUri(target, item.uri)
+						|| (canonicalSource
+							&& utils.isEqualOrParentUri(canonicalTarget, canonicalSource))) {
 						return { conflict: t('gallery.conflict.insideSource', item.name) };
 					}
 					const destination = vscode.Uri.joinPath(target, item.name);
-					const destinationKey = destination.toString();
-					const key = caseInsensitive ? destinationKey.toLowerCase() : destinationKey;
+					// Compare decoded names using the target's file-system rules:
+					// lowercasing percent-encoded URI text misses Unicode case
+					// folding (Ü/ü), letting concurrent renames overwrite each other.
+					const key = utils.fileNameKey(target, item.name);
 					if (destinations.has(key)) {
 						return { conflict: t('gallery.conflict.duplicateName', item.name) };
 					}
@@ -2752,8 +2984,11 @@ class GalleryWebview {
 				// Only rewrite the current clipboard when it is still the one this
 				// paste started from; a Cut/Copy that replaced it during a
 				// navigation wait must not be overwritten by this cleanup.
-				if (clipboardMatches(panelClipboard.get(this), clipboard)) {
-					panelClipboard.set(this, activeItems.length > 0 ? activeClipboard : undefined);
+				const currentState = panelClipboard.get(this);
+				if (currentState && clipboardMatches(currentState, clipboard)) {
+					const nextState = activeItems.length > 0 ? activeClipboard : undefined;
+					panelClipboard.noteClipboardShrunk(currentState, nextState);
+					panelClipboard.set(this, nextState);
 				}
 				vscode.window.showInformationMessage(
 					t('gallery.info.clipboardItemsGone', missingItems.length)
@@ -2763,10 +2998,12 @@ class GalleryWebview {
 					return;
 				}
 			}
-			const clipboardIds = new Set(activeClipboard.items.map(item => item.id));
 			const conflicts = checks
 				.filter((check): check is { conflict: string } => "conflict" in check)
 				.map(check => check.conflict);
+			const skippedItems = checks
+				.filter((check): check is { skipped: TClipboardItem } => "skipped" in check)
+				.map(check => check.skipped);
 			const usable = checks
 				.filter((check): check is { item: TClipboardItem, destination: vscode.Uri } =>
 					"item" in check)
@@ -2779,6 +3016,26 @@ class GalleryWebview {
 				this.postError(webview);
 				return;
 			}
+			if (usable.length === 0) {
+				if (skippedItems.length > 0) {
+					// Every remaining item already lives in the target folder.
+					vscode.window.showInformationMessage(
+						t(activeClipboard.items.length === 1
+							? 'gallery.info.alreadyInTarget.one'
+							: 'gallery.info.alreadyInTarget.other', utils.getUriName(target))
+					);
+					if (isCut && clipboardMatches(panelClipboard.get(this), activeClipboard)) {
+						panelClipboard.set(this, undefined);
+						panelClipboard.markPasteConsumed(activeClipboard, undefined);
+						panelClipboard.markPasteConsumed(clipboard, undefined);
+					}
+				}
+				this.postError(webview);
+				return;
+			}
+			// Preflight can be slow (many stats); another tab may have started a
+			// delete/move/rename on this tree while it ran.
+			if (await this.rejectIfMutationOverlap(pasteUris, webview)) { return; }
 
 			const results = await utils.mapConcurrent(
 				usable,
@@ -2829,21 +3086,30 @@ class GalleryWebview {
 				const failedItems = usable
 					.filter((_, index) => typeof results[index] === "string")
 					.map(entry => entry.item);
+				const remainingClipboard: TClipboardState | undefined = failedItems.length > 0
+					? { items: failedItems, isCut: true }
+					: undefined;
 				// Notifies every panel when the clipboard is shared, so another
 				// tab's Cut dimming clears as soon as this paste succeeds.
-				panelClipboard.set(this, failedItems.length > 0
-					? { items: failedItems, isCut: true }
-					: undefined);
+				panelClipboard.set(this, remainingClipboard);
+				// Record both the snapshot the user pressed Paste on and the
+				// missing-trimmed snapshot actually pasted, so a paste waiting
+				// on either one is recognized as already consumed.
+				panelClipboard.markPasteConsumed(activeClipboard, remainingClipboard);
+				panelClipboard.markPasteConsumed(clipboard, remainingClipboard);
 			}
 
-			await this.refresh(webview, true);
-			// Our own watcher events were suppressed. If the rescan failed and
-			// re-posted the old listing (cut items still visible), retry once,
-			// exactly like delete/move. Copies leave the source in place, so
-			// this check is only meaningful for a cut.
-			if (isCut && this.containsAnyItem(clipboardIds)) {
-				this.scheduleRefresh();
-			}
+			// File work is done: release the guard before the (possibly slow)
+			// rescan so other tabs can paste and prune can resume. The finally
+			// below keeps the guard released on every early return.
+			panelClipboard.endPaste(this);
+
+			const refreshed = await this.refresh(webview, true);
+			// Our own watcher events were suppressed. If the rescan failed, retry
+			// once so pasted items do not stay invisible until a manual refresh.
+			// This also covers cross-tab cuts, whose source IDs are not in the
+			// target listing and therefore cannot be checked for presence here.
+			if (!refreshed) { this.scheduleRefresh(); }
 			reporter.sendTelemetryEvent("gallery.messageListener.pasteItems", {
 				"isCut": isCut.toString(),
 			}, {
@@ -3007,6 +3273,21 @@ class GalleryWebview {
 
 			const name = value.trim();
 			const target = vscode.Uri.joinPath(parentUri, name);
+			// The prompt may stay open while another tab starts a paste into
+			// (or out of) this folder. Check the new folder's own path so
+			// creating a sibling in an ancestor folder is not blocked.
+			const overlapUris = [target];
+			if (await this.canUseFastOperations(parentUri)) {
+				const canonicalParent = await fastRealpath(parentUri);
+				if (canonicalParent) {
+					overlapUris.push(vscode.Uri.joinPath(canonicalParent, name));
+				}
+			}
+			if (await this.rejectIfPasteOverlap(
+				overlapUris.map(uri => ({ uri })), webview,
+			)) {
+				return;
+			}
 			try {
 				await vscode.workspace.fs.stat(target);
 			} catch {
@@ -3015,7 +3296,12 @@ class GalleryWebview {
 					// Suppress the watcher's create event for our own new folder;
 					// the explicit refresh below already covers it.
 					this.expectWatcherChange(target, true, "create", false);
-					await vscode.workspace.fs.createDirectory(target);
+					if (!this.tryBeginMutation([parentUri, target], webview)) { return; }
+					try {
+						await vscode.workspace.fs.createDirectory(target);
+					} finally {
+						this.endMutation();
+					}
 					reporter.sendTelemetryEvent("gallery.messageListener.createFolder", {
 						"confirmed": "true",
 						"created": "true",
@@ -3068,6 +3354,7 @@ class GalleryWebview {
 			this.postError(webview);
 			return;
 		}
+		if (await this.rejectIfPasteOverlap([item], webview)) { return; }
 
 		const parentUri = utils.getParentUri(item.uri);
 		if (!parentUri) { this.postError(webview); return; }
@@ -3100,6 +3387,8 @@ class GalleryWebview {
 
 			const newName = value.trim();
 			if (newName === name) { this.postError(webview); return; }
+			// The rename prompt may stay open while another tab starts a paste.
+			if (await this.rejectIfPasteOverlap([item], webview)) { return; }
 
 			const destination = vscode.Uri.joinPath(parentUri, newName);
 			// A case-only rename targets the same entry; stat() would report the
@@ -3125,6 +3414,7 @@ class GalleryWebview {
 
 			this.expectWatcherChange(item.uri, isFolder, "delete");
 			this.expectWatcherChange(destination, isFolder, "create", false);
+			if (!this.tryBeginMutation([item.uri, destination], webview)) { return; }
 			try {
 				const renamed = caseOnly
 					? await fastCaseRename(item.uri, destination)
@@ -3140,6 +3430,8 @@ class GalleryWebview {
 				this.showError(error);
 				this.postError(webview);
 				return;
+			} finally {
+				this.endMutation();
 			}
 
 			reporter.sendTelemetryEvent("gallery.messageListener.renameItem", {
@@ -3274,6 +3566,7 @@ class GalleryWebview {
 			this.clipboardPruneTimer = undefined;
 		}
 		this.pendingClipboardDeleteUris.clear();
+		this.clipboardPruneRestartPending = false;
 		this.expectedWatcherUris.clear();
 		this.expectedWatcherFolders.clear();
 		this.dirtyWatcherUris.clear();

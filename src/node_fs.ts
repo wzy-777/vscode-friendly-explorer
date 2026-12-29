@@ -49,6 +49,25 @@ export async function canUseFastFileOperations(target: vscode.Uri): Promise<bool
 }
 
 /**
+ * Canonical file URI with symlinks/junctions resolved, or undefined when the
+ * path cannot be resolved through Node fs. Only call this after
+ * `canUseFastFileOperations()` confirmed Node fs and `workspace.fs` see the
+ * same resource (a UI-side extension host would resolve local paths instead
+ * of the remote ones).
+ */
+export async function fastRealpath(uri: vscode.Uri): Promise<vscode.Uri | undefined> {
+	if (!isNativeFileUri(uri)) { return undefined; }
+	const fs = getNodeFs();
+	if (!fs) { return undefined; }
+	try {
+		const real = await fs.promises.realpath(uri.fsPath);
+		return vscode.Uri.file(real);
+	} catch {
+		return undefined;
+	}
+}
+
+/**
  * Metadata for one entry through Node fs. Only safe after
  * `canUseFastFileOperations()` confirmed Node fs and `workspace.fs` see the
  * same resource; callers must fall back to `workspace.fs.stat` when this
