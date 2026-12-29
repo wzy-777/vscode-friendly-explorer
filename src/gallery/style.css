@@ -54,6 +54,14 @@ img {
 	cursor: pointer;
 }
 
+/* Icon buttons must never be squeezed when the toolbar runs out of room:
+   VS Code injects `img { max-width: 100% }` into every webview, so a
+   shrinkable flex button would clamp and squash its icon instead of letting
+   the toolbar scroll. Let the path/search box absorb the shrink only. */
+.toolbar-button {
+	flex-shrink: 0;
+}
+
 .toolbar-button:hover:not(:disabled) {
 	background-color: var(--vscode-toolbar-hoverBackground, rgba(255, 255, 255, 0.1));
 }
@@ -75,6 +83,9 @@ img {
 .toolbar-button img {
 	width: 16px;
 	height: 16px;
+	max-width: none;
+	max-height: none;
+	flex-shrink: 0;
 	display: block;
 }
 
@@ -247,6 +258,7 @@ img {
 
 .view-toggle {
 	display: flex;
+	flex-shrink: 0;
 	margin-left: 8px;
 }
 
@@ -268,6 +280,7 @@ img {
 .sort-options {
 	display: flex;
 	align-items: center;
+	flex-shrink: 0;
 	margin-left: 12px;
 }
 
@@ -297,6 +310,15 @@ select option {
 
 .sort-order {
 	display: flex;
+}
+
+.sort-order-arrow-img {
+	width: 16px;
+	height: 16px;
+	max-width: none;
+	max-height: none;
+	flex-shrink: 0;
+	display: block;
 }
 
 /* ------------------------------ list header ------------------------------ */
