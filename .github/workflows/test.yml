@@ -16,4 +16,8 @@ jobs:
         cache: npm
     - run: npm ci
     # npm test's pretest runs compile-tests, webpack compile and lint first.
+    # sharp's Linux prebuilt crashes the Electron extension host on this runner
+    # (SIGSEGV), so the two sharp-dependent thumbnail tests opt out here.
     - run: xvfb-run -a npm test
+      env:
+        FEXP_SKIP_SHARP_TESTS: '1'

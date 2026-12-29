@@ -817,6 +817,11 @@ suite('Thumbnails', () => {
 	});
 
 	test('ThumbnailStore: uses configured sizes and switches with setSizes', async () => {
+		if (process.env.FEXP_SKIP_SHARP_TESTS === '1') {
+			// Loading sharp's Linux prebuilt inside Electron crashes the extension
+			// host on some CI runners (SIGSEGV); the workflow opts out explicitly.
+			return;
+		}
 		type TSharpTest = {
 			(input: object | Buffer): {
 				png(): { toFile(path: string): Promise<unknown> },
@@ -877,6 +882,7 @@ suite('Thumbnails', () => {
 	});
 
 	test('ThumbnailStore: reuses cache only for the matching source fingerprint', async () => {
+		if (process.env.FEXP_SKIP_SHARP_TESTS === '1') { return; }
 		// Avoid sharp's type declarations (they require a newer @types/node).
 		type TSharpTest = {
 			(input: object | Buffer): {
